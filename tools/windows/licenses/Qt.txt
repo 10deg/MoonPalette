@@ -1,0 +1,13 @@
+MoonPalette 使用动态链接的 Qt 6.10.3、PySide6 6.10.3 和 Shiboken6 6.10.3。
+These unmodified, dynamically linked libraries are used under the GNU LGPL version 3.
+They can be replaced by compatible versions in app/runtime/Lib/site-packages in the
+portable distribution. Debugging such modifications by reverse engineering is permitted.
+The license texts are included alongside this notice.
+
+Qt libraries, copyright The Qt Company Ltd and other contributors.
+Source for the distributed versions and third-party acknowledgments:
+https://download.qt.io/archive/qt/6.10/6.10.3/submodules/
+https://code.qt.io/cgit/qt/qtbase.git/tree/?h=v6.10.3
+https://code.qt.io/cgit/qt/qtsvg.git/tree/?h=v6.10.3
+https://code.qt.io/cgit/pyside/pyside-setup.git/tree/?h=v6.10.3
+https://doc.qt.io/qt-6.10/licenses-used-in-qt.html

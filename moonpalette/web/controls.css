@@ -1,0 +1,136 @@
+/* Shared controls and floating surfaces for the workspace and diagnostic tools. */
+:root {
+  --field: #0e0f11;
+  --head: #191a1c;
+  --menu-border: #41444b;
+  --input-border: #393c41;
+  --line: #303235;
+  --active: #213650;
+  --accent: #9ac2ff;
+  --muted: #a4a9b1;
+  --text: #ebedf0;
+  --outline: #597eae;
+}
+dialog {
+  border: 1px solid var(--menu-border);
+  background: var(--head);
+  color: var(--text);
+  border-radius: 10px;
+  box-shadow: 0 16px 70px #0009;
+  max-height: 90dvh;
+}
+dialog::backdrop {
+  background: #06070bd9;
+  backdrop-filter: blur(5px);
+}
+.flyout,
+#menu {
+  padding: 5px;
+  border-radius: 8px;
+  border: 1px solid var(--menu-border);
+  box-shadow: 0 7px 24px #0009;
+  background: var(--head);
+  max-width: calc(100vw - 12px);
+  max-height: calc(100dvh - 12px);
+}
+dialog .panelhead,
+dialog h2 {
+  font-size: 15px;
+}
+.flyout button,
+.flyout a,
+#menu button {
+  border-radius: 5px;
+  font-size: 13px;
+}
+.flyout :is(button:enabled, a):hover,
+#menu button:enabled:hover {
+  background: #ffffff0e;
+  color: #fff;
+}
+select,
+dialog input:not([type='checkbox'], [type='radio']),
+.entry input {
+  background-color: var(--field);
+  border: 1px solid var(--input-border);
+  border-radius: 5px;
+  color: var(--text);
+}
+select,
+.gradePanel select,
+dialog select,
+#limb_mode {
+  appearance: none;
+  padding-right: 23px;
+  background-image:
+    linear-gradient(45deg, transparent 50%, #b8c2cf 50%),
+    linear-gradient(135deg, #b8c2cf 50%, transparent 50%);
+  background-repeat: no-repeat;
+  background-size: 5px 5px;
+  background-position:
+    calc(100% - 12px) 52%,
+    calc(100% - 7px) 52%;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+select:enabled:hover,
+input[type='number']:enabled:hover {
+  border-color: #5e6978;
+}
+:where(button, select, input, a):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+@media (forced-colors: active) {
+  select,
+  .gradePanel select,
+  dialog select,
+  #limb_mode {
+    appearance: auto;
+    background-image: none;
+  }
+}
+input[type='checkbox'][role='switch'] {
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+  margin: 0;
+  flex: none;
+  border: 1px solid #52575e;
+  background: #26292e;
+  border-radius: 5px;
+  padding: 2px;
+  width: 28px;
+  height: 16px;
+  transition:
+    background-color 0.15s,
+    border-color 0.15s;
+}
+input[type='checkbox'][role='switch']::before {
+  content: '';
+  display: block;
+  width: 10px;
+  height: 10px;
+  border-radius: 3px;
+  background: #a1a7b0;
+  transition:
+    transform 0.15s,
+    background-color 0.15s;
+}
+input[type='checkbox'][role='switch']:checked {
+  background: #223c5a;
+  border-color: #587fae;
+}
+input[type='checkbox'][role='switch']:checked::before {
+  transform: translateX(12px);
+  background: #a7cdff;
+}
+input[role='switch']:hover {
+  border-color: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  input[role='switch']::before {
+    transition: none !important;
+  }
+}

@@ -1,0 +1,721 @@
+.rowSum,
+.rowSum label,
+.pointEdit,
+.pointEdit label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.gradePanel select,
+.gradePanel input[type='number'] {
+  background: var(--field);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 4px 6px;
+}
+#mixPreset {
+  width: 100%;
+  height: 29px;
+  font-size: 12px;
+  margin: 0 0 9px;
+  cursor: pointer;
+}
+#outputRow,
+#curveChannels {
+  margin: 0 0 7px;
+}
+#outputRow button,
+#curveChannels button {
+  font-size: 12px;
+}
+.gradePanel :is([data-ch='0'], [data-line='1'])[aria-pressed='true'] {
+  color: #ffaaaa;
+  background: #512e39;
+}
+.gradePanel :is([data-ch='1'], [data-line='2'])[aria-pressed='true'] {
+  color: #99e9c8;
+  background: #243f3b;
+}
+.gradePanel :is([data-ch='2'], [data-line='3'])[aria-pressed='true'] {
+  color: #a9ccff;
+  background: #283957;
+}
+.gradeSlider {
+  display: grid;
+  grid-template-columns: 66px minmax(50px, 1fr) 64px;
+  gap: 10px;
+  align-items: center;
+  min-height: 32px;
+}
+.gradeSlider label {
+  white-space: nowrap;
+}
+#mixInputs label {
+  color: var(--accent);
+  font-weight: 500;
+}
+.gradePanel .gradeSlider input[type='range'] {
+  margin: 0;
+}
+.gradePanel input[type='number'] {
+  width: 100%;
+  padding: 2px 5px;
+  text-align: center;
+  line-height: 20px;
+  appearance: textfield;
+}
+.gradePanel input::-webkit-inner-spin-button,
+.gradePanel input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.gradeSlider.computed input[type='range'] {
+  opacity: 0.48;
+  cursor: default;
+}
+.gradePanel .computed input[type='number'] {
+  border-color: transparent;
+  color: var(--accent);
+  background: #ffffff06;
+}
+.rowSum {
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+  margin: 8px 0 6px;
+}
+.rowSum label,
+.rowSum input {
+  cursor: pointer;
+}
+.rowSum input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.warn {
+  color: #ffbe8c;
+}
+#formula {
+  font:
+    12px/1.6 ui-monospace,
+    monospace;
+  color: var(--accent);
+  text-align: center;
+  overflow-wrap: anywhere;
+  padding: 4px 3px;
+  background: var(--active);
+  border-radius: 6px;
+}
+#plot {
+  display: block;
+  width: 100%;
+  height: clamp(150px, 19vh, 220px);
+  background: var(--field);
+  cursor: crosshair;
+  touch-action: none;
+  border-radius: 7px;
+}
+#plot:focus-visible {
+  outline: 1px solid var(--accent);
+}
+#curvePanelBody:disabled #plot {
+  pointer-events: none;
+}
+.pointEdit {
+  margin-top: 9px;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 12px;
+}
+.gradePanel .pointEdit input {
+  width: 52px;
+}
+.gradePanel .pointEdit input:disabled {
+  opacity: 0.5;
+}
+#plot.regional {
+  cursor: default;
+  touch-action: pan-y;
+}
+#curveChannels {
+  gap: 1px;
+}
+#curveChannels button {
+  padding: 0 3px;
+  position: relative;
+}
+#curveChannels button:nth-child(-n + 2) {
+  flex: 1.4;
+}
+#curveChannels button.hasEdit::after {
+  content: '';
+  position: absolute;
+  bottom: 2px;
+  width: 4px;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 1px;
+}
+#regionSliders {
+  margin-top: 6px;
+}
+#curvePanelBody .pointEdit {
+  justify-content: center;
+  gap: 16px;
+}
+#levels {
+  margin: 4px 0 2px;
+  padding: 0 0 5px;
+  border-bottom: 1px solid var(--line);
+}
+.levelFields {
+  display: grid;
+  align-items: center;
+  gap: 5px;
+  grid-template-columns: 1fr repeat(3, minmax(0, 0.85fr));
+}
+.levelFields input {
+  height: 23px;
+}
+#levelTrack {
+  position: relative;
+  margin: 2px 8px 4px;
+  height: 23px;
+  touch-action: none;
+}
+#levelTrack::before {
+  content: '';
+  position: absolute;
+  inset: 1px 0 auto;
+  height: 7px;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px #ffffff17;
+  background: linear-gradient(to right, #000, #fff);
+}
+.levelMarker {
+  position: absolute;
+  top: 2px;
+  transform: translateX(-50%);
+  width: 18px;
+  min-height: 22px;
+  border: none;
+  padding: 0;
+  cursor: ew-resize;
+  touch-action: none;
+}
+.levelMarker::before,
+.levelMarker::after {
+  content: '';
+  position: absolute;
+  top: 6px;
+  clip-path: polygon(50% 0, 100% 52%, 100% 100%, 0 100%, 0 52%);
+  width: 12px;
+  height: 12px;
+  background: #a6abba;
+}
+.levelMarker::after {
+  top: 7.5px;
+  width: 9px;
+  height: 9px;
+  background: #090a0d;
+}
+.levelMarker:nth-child(2)::after {
+  background: #7f858e;
+}
+.levelMarker:last-child::after {
+  background: #f7f8fa;
+}
+.levelMarker:is(:focus-visible, :hover, :active) {
+  z-index: 1;
+  outline: none;
+}
+.levelMarker:is(:focus-visible, :hover, :active)::before {
+  background: var(--accent);
+}
+#tonal .gradeSlider,
+#regionSliders .gradeSlider {
+  min-height: 30px;
+}
+#tonal .gradeSlider,
+#regionSliders .gradeSlider,
+#manual .basicSlider {
+  grid-template-columns: 66px minmax(0, 1fr) 59px;
+  gap: 8px;
+}
+.gradeSlider input[type='range'] {
+  min-width: 0;
+}
+.gradeSlider input[type='range']::-webkit-slider-runnable-track {
+  background: linear-gradient(
+    90deg,
+    #393d42 min(50%, var(--pos)),
+    var(--accent) min(50%, var(--pos)) max(50%, var(--pos)),
+    #393d42 max(50%, var(--pos))
+  );
+}
+#mixInputs .gradeSlider input[type='range']::-webkit-slider-runnable-track {
+  background: linear-gradient(90deg, var(--accent) var(--pos), #393d42 var(--pos));
+}
+.presetLine label {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+}
+.presetLine {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 9px;
+}
+.presetLine #mixPreset {
+  min-width: 0;
+  flex: 1;
+  margin: 0;
+}
+#compareMixers {
+  font-size: 12px;
+  color: var(--accent);
+  padding: 0 2px;
+  gap: 2px;
+  min-height: 28px;
+}
+#compareMixers i,
+#compareMixers svg {
+  width: 15px;
+  height: 15px;
+}
+#outputRow button {
+  padding-inline: 6px;
+}
+#hist {
+  width: 100%;
+  height: 100%;
+  display: block;
+  background: #06070a36;
+  border-radius: 4px;
+}
+#histKeys {
+  gap: 0;
+}
+#histKeys button {
+  min-height: 23px;
+  font: 500 12px var(--mono);
+  padding: 0 6px;
+  color: #666c77;
+}
+#histKeys [aria-pressed='true'][data-hist='1'] {
+  color: #ff8583;
+}
+#histKeys [aria-pressed='true'][data-hist='2'] {
+  color: #71dcab;
+}
+#histKeys [aria-pressed='true'][data-hist='3'] {
+  color: #77adff;
+}
+#manual {
+  display: grid;
+  gap: 2px;
+}
+#manual .basicSlider {
+  display: grid;
+  grid-template-columns: 66px minmax(50px, 1fr) 64px;
+  align-items: center;
+  gap: 10px;
+  min-height: 30px;
+}
+#manual .toggle {
+  min-height: 27px;
+}
+#manual input[type='range'] {
+  margin: 0;
+  grid-column: 2;
+  grid-row: 1;
+}
+#manual .valueEdit {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font: 11px var(--mono);
+  color: var(--muted);
+}
+.valueEdit input {
+  background: var(--field);
+  border: 1px solid var(--line);
+  padding: 3px 4px;
+  border-radius: 5px;
+  width: 42px;
+  appearance: textfield;
+  font: 12px var(--mono);
+  text-align: center;
+  color: #b1d1ff;
+}
+.valueEdit input::-webkit-inner-spin-button,
+.valueEdit input::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+#manualHint {
+  margin-bottom: 5px;
+}
+#saturation::-webkit-slider-runnable-track {
+  background: linear-gradient(90deg, #80838c, #94b8f5, #87cebe, #e4cb83, #ec8c75);
+}
+#gradeHint {
+  margin: 6px var(--pad);
+}
+.gradePanel input[type='number'] {
+  font: 12px/18px var(--mono);
+  color: #b1d1ff;
+}
+
+/* Per-colour and tonal colour controls */
+#hueBands {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 9px;
+}
+#hueBands button {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 2px;
+  color: var(--muted);
+  font-size: 12px;
+  border: 1px solid transparent;
+  position: relative;
+}
+#hueBands button[aria-pressed='true'] {
+  color: var(--accent);
+  border-color: var(--outline);
+  background: var(--active);
+}
+/* Three-way and enlarged grading wheels share a single colour model. */
+#wheelViews {
+  margin-bottom: 5px;
+  padding: 2px;
+  gap: 1px;
+}
+#wheelViews button {
+  min-width: 0;
+  gap: 4px;
+  padding: 0 2px;
+  min-height: 25px;
+  font-size: 12px;
+}
+#wheelViews button span {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  background: #101113;
+}
+#wheelViews [data-view='1'] span {
+  background: #85888b;
+}
+#wheelViews [data-view='2'] span {
+  background: #eef0f4;
+}
+#wheelViews svg {
+  width: 14px;
+  height: 14px;
+}
+#wheelGroup {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  justify-items: center;
+  gap: 0 8px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.wheelUnit {
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
+  max-width: 156px;
+}
+#wheelGroup:not(.detail) .wheelUnit[data-zone='1'] {
+  grid-area: 1 / 1 / 2 / 3;
+  width: calc(50% - 4px);
+}
+#wheelGroup.detail {
+  grid-template-columns: 1fr;
+}
+#wheelGroup.detail .wheelUnit {
+  max-width: 235px;
+}
+.wheelHead {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+}
+.wheelHead button {
+  min-height: 23px;
+  color: var(--muted);
+  font-size: 12px;
+  padding: 0 6px;
+  gap: 3px;
+}
+.wheelUnit.activeWheel .wheelLabel {
+  color: #dae9ff;
+}
+.wheelEye {
+  position: absolute;
+  right: 0;
+  width: 24px;
+  opacity: 0.45;
+  touch-action: none;
+}
+.wheelEye .slash {
+  display: none;
+}
+.tinted .wheelEye {
+  opacity: 1;
+}
+.wheelEye[aria-pressed='true'] .slash {
+  display: block;
+}
+.wheelHead:has(.wheelEye[aria-pressed='true']) + .wheelFace {
+  filter: grayscale(1);
+  opacity: 0.65;
+}
+button.wheelFace {
+  display: block;
+  position: relative;
+  width: min(calc(100% - 24px), 116px);
+  aspect-ratio: 1;
+  padding: 0;
+  margin: 10px 0;
+  border: 0;
+  border-radius: 50%;
+  touch-action: none;
+  cursor: crosshair;
+  background:
+    radial-gradient(circle closest-side, #949494, transparent),
+    conic-gradient(from 90deg, #fd5350, #e752fc, #5867fa, #49e8ed, #50d76b, #ffeb61, #fd5350);
+  box-shadow:
+    0 0 0 1px #050607,
+    0 0 0 7px #101113,
+    0 0 0 8px #2b2d30;
+  -webkit-tap-highlight-color: transparent;
+}
+.detail .wheelFace {
+  width: min(calc(100% - 28px), 196px);
+  margin: 13px 0;
+}
+.wheelFace::before {
+  content: '';
+  position: absolute;
+  inset: calc(50% - 1.5px);
+  background: #e4e6eb;
+  box-shadow: 0 0 0 1px #0005;
+  border-radius: 50%;
+}
+.wheelRay {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 50%;
+  height: 1px;
+  transform-origin: 0 50%;
+  transform: translateY(-50%) rotate(var(--angle));
+  pointer-events: none;
+  background: linear-gradient(to right, #20232a88 0 var(--ray), transparent var(--ray) 100%);
+}
+.wheelFace:is(:hover, .dragging) .wheelRay {
+  background: linear-gradient(to right, #17191fc4 0 var(--ray), #ffffff85 var(--ray) 100%);
+}
+.hueGrip {
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 5px);
+  width: 7px;
+  height: 7px;
+  transform: translate(-50%, -50%);
+  background: #e4e7ed;
+  border: 1px solid #13151b;
+  box-shadow: 0 0 0 1px #0007;
+  border-radius: 50%;
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+}
+.hueGrip::before {
+  content: '';
+  position: absolute;
+  inset: -6px;
+  border-radius: 50%;
+}
+.hueGrip:active,
+.wheelFace.dragging {
+  cursor: grabbing;
+}
+.wheelFace i {
+  position: absolute;
+  display: block;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  border: 1.75px solid #fff;
+  box-shadow:
+    0 0 0 1px #000b,
+    inset 0 0 0 0.75px #0004;
+  border-radius: 50%;
+  cursor: grab;
+}
+.detail .wheelFace i {
+  width: 13px;
+  height: 13px;
+}
+.wheelFace.dragging i {
+  cursor: grabbing;
+}
+.wheelUnit input.wheelLight {
+  width: 84%;
+  margin: 0;
+  height: 19px;
+}
+.wheelUnit .wheelLight::-webkit-slider-runnable-track {
+  background: linear-gradient(90deg, #414346, #c9cdd2);
+}
+.wheelUnit .wheelLight::-moz-range-track {
+  background: linear-gradient(90deg, #414346, #c9cdd2);
+}
+.wheelUnit .wheelLight::-webkit-slider-thumb {
+  width: 9px;
+  height: 9px;
+  margin-top: -3px;
+  box-shadow: 0 0 0 1.3px #151617;
+}
+#wheelReadout {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+  min-height: 27px;
+  margin-top: 4px;
+  width: 100%;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+#wheelReadout[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+#wheelZone {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+}
+#wheelZone::before {
+  content: '';
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--swatch);
+  box-shadow: 0 0 0 1px #ffffff38;
+}
+#wheelValues {
+  font: 11px var(--mono);
+  white-space: pre;
+  color: #c8cdd5;
+}
+#wheelBlend {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  margin-top: 5px;
+}
+#hueBands {
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 2px;
+}
+#hueBands button {
+  font-size: 11px;
+  gap: 4px;
+  padding-inline: 0;
+  white-space: nowrap;
+  letter-spacing: -0.3px;
+}
+#hueBands button::before {
+  content: '';
+  width: 14px;
+  height: 14px;
+  background: var(--swatch);
+  border-radius: 50%;
+}
+#hueBands button[aria-pressed='true']::before {
+  box-shadow:
+    0 0 0 1.5px var(--active),
+    0 0 0 2.5px white;
+}
+#balanceZone {
+  margin-bottom: 7px;
+}
+#balanceZone button {
+  font-size: 12px;
+  padding: 0 2px;
+  position: relative;
+}
+#balancePanelBody .toggle {
+  margin-top: 5px;
+}
+#hueBands button.changed::after,
+#balanceZone button.changed::after {
+  content: '';
+  background: var(--accent);
+  position: absolute;
+  right: 2px;
+  top: 2px;
+  height: 4px;
+  width: 4px;
+  border-radius: 50%;
+}
+#axis0Range {
+  --track: linear-gradient(90deg, #58d3d4, #646669, #ed6868);
+}
+#axis1Range {
+  --track: linear-gradient(90deg, #db6eda, #646669, #60cb8b);
+}
+#axis2Range {
+  --track: linear-gradient(90deg, #eddb61, #646669, #6f9bf9);
+}
+#wheel0Range {
+  --track: linear-gradient(90deg, #ff5151, #fdec65, #5ad965, #48e9e9, #5878ff, #e64ff8, #ff5151);
+}
+#hsl0Range {
+  --track: linear-gradient(
+    90deg,
+    hsl(calc(var(--h) - 30) 62% 56%),
+    hsl(var(--h) 68% 63%),
+    hsl(calc(var(--h) + 30) 62% 56%)
+  );
+}
+#hsl1Range,
+#wheel1Range {
+  --track: linear-gradient(90deg, #787a80, hsl(var(--h) 82% 61%));
+}
+#hsl2Range,
+#wheel2Range {
+  --track: linear-gradient(90deg, hsl(var(--h) 48% 20%), hsl(var(--h) 60% 82%));
+}
+#hslInputs input::-webkit-slider-runnable-track,
+#wheelInputs input::-webkit-slider-runnable-track,
+#balanceInputs input::-webkit-slider-runnable-track {
+  background: var(--track);
+}
+#hslInputs input::-moz-range-track,
+#wheelInputs input::-moz-range-track,
+#balanceInputs input::-moz-range-track {
+  background: var(--track);
+}
+#blendingRange::-webkit-slider-runnable-track {
+  background: linear-gradient(to right, var(--accent) var(--pos), #393d42 var(--pos));
+}

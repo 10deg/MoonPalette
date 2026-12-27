@@ -1,0 +1,21 @@
+.venv/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.DS_Store
+dist/
+build/
+.ruff_cache/
+# User observations and offline review reports
+/*.tif
+/*.tiff
+/*-Moon.jpg
+/results/
+/docs/cleanup*.csv
+/docs/cleanup.md
+# Local settings, credentials and generated release artifacts
+.env
+.env.*
+/workspace.json
+*.log
+/tools/windows/node_modules/

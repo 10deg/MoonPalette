@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MoonPalette 彩月调色盘 ©10deg · 多日期联合校准</title>
+<link rel="icon" href="/moonpalette.svg"><link rel="stylesheet" href="joint.css">
+<link rel="stylesheet" href="/controls.css">
+<script src="capture.js" defer></script>
+<script src="joint.js" defer></script></head>
+<body>
+<header><a href="https://github.com/10deg/MoonPalette" target="_blank" rel="noopener noreferrer" title="打开 MoonPalette 的 GitHub 主页"><img src="/moonpalette.svg" alt="MoonPalette GitHub 主页"></a><a href="/" title="返回工作区">MoonPalette ©10deg</a><span>多日期联合校准</span><small>仅在本机处理</small></header>
+<main>
+<section><div class="bar"><h1>观测序列</h1><button id="add">＋ 添加观测图</button><input type="file" id="files" accept=".tiff,.tif,.png,.jpg,.jpeg" multiple hidden></div>
+<p>添加至少两张整月原片，月缘外保留天空。整组不超过 640 MiB。</p>
+<div id="rows"></div>
+<template id="entry"><div class="entry"><b></b><label>当地拍摄时间<input type="datetime-local" step="1"></label><label>UTC 偏移<input value="+08:00" pattern="[+\-][0-9]{2}:[0-9]{2}"></label><label>纬度 °N<input type="number" step="any" min="-90" max="90" value="31.23" required></label><label>经度 °E<input type="number" step="any" min="-180" max="180" value="121.47" required></label><button title="移除观测图" aria-label="移除观测图">×</button></div></template>
+<p>默认地点为上海，时区为 UTC+8。不同地点请逐张修改。</p>
+<div class="bar grade"><label>配色方案<select id="palette"><option value="neutral">原色</option><option value="pearl">低饱和</option><option value="copper">暖色增强</option><option value="ocean">冷色增强</option><option value="mineral">冷暖对比</option><option value="jade">青橙</option><option value="iris">紫金</option><option value="amber">琥珀</option></select></label>
+<label>饱和度增益<select id="gain"><option value="1">1×</option><option value="3">3×</option><option value="5">5×</option><option value="6" selected>6×</option><option value="8">8×</option></select></label>
+<label class="stretch"><input id="stretch" type="checkbox" role="switch" checked>自动拉伸明度</label>
+</div>
+<div class="bar"><label>联合算法<select id="algorithm" aria-describedby="purpose"><optgroup label="常用场景"><option value="surface" selected>基础彩月 · 0.12 月面局部校正</option><option value="mixture">跨日期统一 · 0.16 地貌混合</option><option value="contrast">近色保护 · 0.17 空间与近色约束</option></optgroup><optgroup label="实验与历史版本"><option value="modes">0.29 · 局部双峰色度与跨日期响应（实验）</option><option value="response">0.28 · 局部色度分布与跨日期响应（实验）</option><option value="branches">0.27 · 地貌与共享材质分项校正（实验）</option><option value="hybrid">0.26 · 材质混合与双重约束（实验）</option><option value="dualgraph">0.25 · 地理与近色双重约束（实验）</option><option value="neighbors">0.24 · 独立空间校正与邻点约束（实验）</option><option value="vector">0.23 · 空间与材质向量联合校正（实验）</option><option value="components">0.22 · 分向色度可信度（实验）</option><option value="coverage">0.21 · 材质覆盖与预测可信度（实验）</option><option value="material">0.20 · 材质响应与蓝绿排序（实验）</option><option value="regional">0.19 · 分区光谱校正与短向量保护（实验）</option><option value="prior">0.18 · Clementine 光谱先验（实验）</option><option value="termwise">0.15 · 逐项自适应（实验）</option><option value="interaction">0.14 · 地貌与光照交互（实验）</option><option value="rangefield">0.13 · 局部相关长度（实验）</option><option value="robust">0.11 · 稳健代表色</option><option value="directional">0.10 · 色差方向与边缘校正</option><option value="balanced">0.9 · 分亮度近色保护</option><option value="local">0.8 · 暗区近色保护</option><option value="adaptive">0.7 · 两阶段联合</option><option value="protected">0.6 · 区分度保护</option><option value="legacy">0.5 · 旧版联合</option></optgroup></select></label>
+<button id="run" class="primary" disabled>开始联合校准</button></div><p id="purpose" aria-live="polite"></p></section>
+<p role="status" id="status"></p>
+<section id="results" hidden>
+<div class="bar"><h2 id="title">校准结果</h2><div id="versions"><button>单图</button><button class="active">联合</button></div></div>
+<div id="metrics"></div>
+<p>分区验证比较训练区内的跨日期色差，数值越低越一致。此处为增强前结果。预览保留原始拍摄方向。</p>
+<details class="technical"><summary>查看色度保护和模型验证详情</summary><p id="separation"></p></details>
+<details id="weights" hidden><summary>地貌与光照各项的实际权重</summary>
+<p>100% 表示保留该项的全部拟合系数。0% 表示停用该项。此处只调整地貌模型内部贡献，显示饱和度保持不变。</p>
+<div id="terms"></div></details>
+<div class="bar"><label>导出格式<select id="format"><option value="tiff">16 位 sRGB TIFF</option><option value="linear">16 位线性 TIFF</option></select></label><small>导出使用实际生效的模型，切换预览不影响导出。</small></div>
+<div id="photos"></div>
+<div class="bar"><button id="csv">共同色度 CSV</button><button id="json">校准报告 JSON</button></div>
+<details class="technical"><summary>如何比较算法和解读 CSV</summary><p>配色和自动拉伸仅影响渲染。比较算法时可选原色，关闭拉伸。CSV 保存共同地理位置的相对色度估计与校准前后差异。各晚共有的系统误差仍可能保留。</p></details>
+</section></main></body></html>

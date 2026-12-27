@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MoonPalette 彩月调色盘 ©10deg · 月面校色</title>
+<link rel="icon" href="/moonpalette.svg"><link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="/controls.css">
+<script src="capture.js" defer></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<header>
+  <div class="brand"><a href="https://github.com/10deg/MoonPalette" target="_blank" rel="noopener noreferrer" title="打开 MoonPalette 的 GitHub 主页"><img src="/moonpalette.svg" alt="MoonPalette GitHub 主页"></a>MoonPalette ©10deg</div>
+  <div class="sep"></div>
+  <button id="open" class="outline"><i data-icon="folder"></i>导入图像</button>
+  <a class="joint-link" href="/" target="_blank" rel="noopener">返回彩月工作区 ↗</a>
+  <input id="file" type="file" accept=".jpg,.jpeg,.png,.tif,.tiff" hidden>
+  <div class="spacer"></div>
+  <span class="local" title="图像仅在本机处理"><b></b>本地处理</span>
+  <button id="export" class="primary" disabled><i data-icon="download"></i>导出图像<i data-icon="down"></i></button>
+  <div id="menu" hidden>
+    <strong>原始尺寸 · 16 位 RGB</strong>
+    <button data-fmt="tiff">TIFF 成片 <small>sRGB</small></button>
+    <button data-fmt="linear">TIFF 后期 <small>线性 RGB</small></button>
+    <button data-fmt="png">PNG 分享 <small>sRGB</small></button>
+    <button data-fmt="json">处理报告 <small>JSON</small></button>
+  </div>
+</header>
+<main>
+  <section class="workspace">
+    <div class="toolbar">
+      <div class="filename"><i data-icon="file"></i><span id="name">月面样片</span><button class="badge" id="demoBadge" title="重新载入内置示例">重载示例</button></div>
+      <span id="meta"></span>
+      <div class="spacer"></div>
+      <div id="views" class="seg">
+        <button data-view="before">原图</button><button data-view="split" class="active"><i data-icon="split"></i>滑动对比</button><button data-view="after">效果</button>
+      </div>
+    </div>
+    <div id="stage">
+      <canvas id="photo"></canvas>
+      <div id="comparison">
+        <span class="tag left">原图</span><span class="tag right">校色后</span>
+        <div id="divider" role="slider" tabindex="0" aria-label="对比分界线" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+          <div><i data-icon="arrows"></i></div>
+        </div>
+      </div>
+      <div id="drop" hidden>松开以导入月面图像</div>
+      <div id="busy">载入样片…</div>
+      <div id="notice" hidden></div>
+    </div>
+    <footer>
+      <button id="mask" aria-pressed="false" title="以绿色显示参与校色统计的区域"><i data-icon="focus"></i>采样区</button>
+      <div class="zoom">
+        <button id="minus" class="icon" title="缩小"><i data-icon="minus"></i></button>
+        <button id="ratio" title="按预览像素显示">100%</button>
+        <button id="plus" class="icon" title="放大"><i data-icon="plus"></i></button>
+        <span class="sep"></span>
+        <button id="fit" class="icon" title="适应窗口"><i data-icon="fit"></i></button>
+      </div>
+      <button id="report"><i data-icon="info"></i>处理信息</button>
+    </footer>
+  </section>
+  <aside>
+    <div class="panelhead"><h2><i data-icon="sliders"></i>校色参数</h2><button id="reset"><i data-icon="reset"></i>重置参数</button></div>
+    <div class="section quick">
+      <h3>基础彩月 <span>16 位输出</span></h3>
+      <label>配色方案<select id="palette"><option value="neutral">原色</option><option value="pearl">低饱和</option><option value="copper">暖色增强</option><option value="ocean">冷色增强</option><option value="mineral">冷暖对比</option><option value="jade">青橙</option><option value="iris">紫金</option><option value="amber">琥珀</option></select></label>
+      <label>月缘色边修复<input type="checkbox" role="switch" id="defringe" checked></label>
+      <label class="limb-method" hidden>修复方式
+        <select id="limb_mode" aria-describedby="limbHelp">
+          <option value="adaptive" data-help="适合日常拍摄。结合通道细节、邻近地形和光谱线索，兼顾去色边与保色。">0.41 光学补偿 + 自适应保色 · 默认</option>
+          <option value="spectral" data-help="适合检查极区细微冷暖差异。定位可靠时参考极区光谱，可能保留少量残边。">0.40 光谱保色 · 保留细微色斑</option>
+          <option value="guarded" data-help="适合修复后坑壁冷暖色调发生反转的情况。极区仅依据实拍保色。">0.39 坑壁保色 · 减少色相反转</option>
+          <option value="ridge" data-help="适合受光坑壁有明显彩边的照片。真实的小色斑也可能减弱。">0.38 坑壁去色边 · 抑制强色斑</option>
+          <option value="hybrid" data-help="适合色边集中在外轮廓的照片。用内侧邻色修复窄带，保留更深处的坑壁色差。">0.37 光学补偿 + 窄带邻色修复</option>
+          <option value="optical" data-help="只补偿通道偏移和扩散差异。适合核对月缘原有色差，可能留下残边。">0.37 仅光学补偿 · 不借用邻色</option>
+          <option value="local" data-help="直接用月面内侧邻色修复外轮廓窄带。适合对照光学补偿的影响。">0.36 仅邻色修复 · 跳过光学补偿</option>
+        </select>
+      </label>
+      <small id="limbHelp" aria-live="polite" hidden></small>
+      <label>颜色反相<select id="invert"><option value="none">不反相</option><option value="chroma">色度反相</option><option value="negative">全图负片</option><option value="negative_black">黑底负片</option></select></label>
+      <label>输出通道<select id="order"><option>RGB</option><option>RBG</option><option>GRB</option><option>GBR</option><option>BRG</option><option>BGR</option></select></label>
+      <label>自动拉伸明度<input type="checkbox" role="switch" id="stretch"></label>
+      <button id="quick" class="primary" title="启用明度拉伸、色彩校准、暗部保护和 6 倍饱和度">应用基础彩月预设 · 6×</button>
+    </div>
+    <div class="section first">
+      <h3>校色模式</h3>
+      <div class="seg modes">
+        <button id="standard" class="active"><i data-icon="moon"></i>月面标准化</button>
+        <button id="reference"><i data-icon="layers"></i>参考匹配</button>
+      </div>
+      <div id="refarea" hidden>
+        <button id="refopen" class="outline"><i data-icon="plus"></i><span id="refname">选择参考图像</span></button>
+        <label>参考曲线<select id="ref_encoding"><option value="auto">自动识别</option><option value="linear">线性 RGB</option><option value="srgb">sRGB</option></select></label>
+        <label>参考图区域<select id="ref_crop"><option value="full">整张</option><option value="left">左半幅</option><option value="right">右半幅</option></select></label>
+        <small id="method"></small>
+      </div>
+      <label id="anchorRow" title="优先用内置 LROC 样本中的共同地貌估算色差。关闭后使用亮区统计。">LROC 地貌匹配<input type="checkbox" role="switch" id="use_anchor" checked></label>
+      <label>输入曲线<select id="encoding"><option value="auto">自动识别</option><option value="linear">线性 RGB</option><option value="srgb">sRGB</option></select></label>
+    </div>
+    <div class="section">
+      <h3>预处理<button id="geo"><i data-icon="focus"></i><span id="geoText">观测信息设置</span></button></h3>
+      <label title="以绿色为基准，估计红色、蓝色通道的亚像素平移">自动通道对齐<input type="checkbox" role="switch" id="auto_align" checked></label>
+      <label title="用边缘暗背景估计各通道的天光平面">天光扣除<input type="checkbox" role="switch" id="remove_sky" checked></label>
+    </div>
+    <div class="section adjustments">
+      <h3>色彩调整</h3>
+      <label title="放宽暗区取样，用邻域信号保护月海色度，同时抑制接近黑场的噪声">暗月海色度保护<input type="checkbox" role="switch" id="protect" checked></label>
+      <label id="gradientRow" title="仅用于 LROC。自动在改善较小时混合原模型，完整模式仍需通过分区验证。">亮度梯度<select id="gradient"><option value="auto">自动平衡</option><option value="full">完整补偿</option><option value="off">关闭 · 0.3</option></select></label>
+      <label title="按分区验证结果选择曲面、局部亮度项和强度">空间色偏校正<input type="checkbox" role="switch" id="spatial" checked></label>
+      <label for="strength">校色强度<output id="strengthOut"></output></label>
+      <input type="range" id="strength" min="0" max="1" step=".01" value="1">
+      <label for="sigma">色彩平滑<output id="sigmaOut"></output></label>
+      <input type="range" id="sigma" min="0" max="12" step=".1" value="2.5">
+      <label for="saturation">饱和度增益<output id="saturationOut"></output></label>
+      <input type="range" id="saturation" min="0" max="12" step=".1" value="6">
+    </div>
+    <div class="section histogram">
+      <h3>直方图<span><em>R</em><em>G</em><em>B</em></span></h3>
+      <canvas id="hist" title="结果图采样区 · sRGB"></canvas>
+      <div class="axis"><span>0</span><span>128</span><span>255</span></div>
+    </div>
+  </aside>
+</main>
+<dialog id="modal"><div class="panelhead"><h2 id="title">处理信息</h2><button class="icon" id="close" title="关闭"><i data-icon="close"></i></button></div>
+<div id="diagnostics"></div>
+</dialog>
+<dialog id="observation">
+<form id="obsForm">
+  <div class="panelhead"><h2>观测信息设置</h2><button id="cancelGeo" class="icon" type="button" title="关闭"><i data-icon="close"></i></button></div>
+  <div class="geoBody">
+    <p>填入当地拍摄时间和观测点。时间留空时尝试从地貌估算视角。坐标预填上海市中心，可修改。</p>
+    <div id="geoFields"></div>
+    <div class="actions"><button type="button" id="clearGeo">清空时间</button><button class="primary">应用配准</button></div>
+  </div>
+</form></dialog>
+</body></html>

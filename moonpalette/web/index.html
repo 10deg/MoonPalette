@@ -1,0 +1,867 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>MoonPalette 彩月调色盘 ©10deg</title>
+    <link rel="icon" href="/moonpalette.svg" />
+    <link rel="stylesheet" href="/studio.css" />
+    <link rel="stylesheet" href="/grading.css" />
+    <link rel="stylesheet" href="/controls.css" />
+    <script defer src="/capture.js"></script>
+    <script defer src="/grading.js"></script>
+    <script defer src="/effects.js"></script>
+    <script defer src="/studio.js"></script>
+  </head>
+
+  <body>
+    <main>
+      <section class="desk" aria-label="照片预览">
+        <div class="tools" role="toolbar" aria-label="照片处理">
+          <a id="projectHome" href="https://github.com/10deg/MoonPalette" target="_blank"
+             rel="noopener noreferrer" title="打开 MoonPalette 的 GitHub 主页">
+            <img src="/moonpalette.svg" alt="MoonPalette GitHub 主页" width="26" height="26" />
+          </a>
+          <button class="icon" id="more" data-popup="moreMenu" title="更多操作">
+            <i data-i="down"></i>
+          </button>
+          <button id="import" title="导入照片">
+            <i data-i="open"></i><b id="importVerb">导入</b><span id="importTarget">照片</span>
+          </button>
+          <div id="addSlot"></div>
+          <input type="file" id="files" accept=".tif,.tiff,.png,.jpg,.jpeg" multiple hidden />
+          <span class="vline"></span>
+          <div class="seg" id="inputMode" aria-label="处理模式">
+            <button data-mode="auto" title="按每张照片的取景自动定位和校色" aria-pressed="true">
+              <i data-i="wand"></i>自动校色
+            </button>
+            <button data-mode="post" title="已校色的成片，跳过自动校色和拉伸">仅后期</button>
+          </div>
+          <button
+            id="setupSingle"
+            aria-expanded="false"
+            aria-controls="setupWindow"
+            title="自动校色设置"
+            aria-label="自动校色设置"
+            hidden
+          >
+            <i data-i="tune"></i><span><span class="long">自动</span>校色设置</span>
+          </button>
+          <span class="spacer"></span>
+          <div id="infoSlot">
+            <button id="info" title="查看照片、校色过程和输出信息" aria-label="照片与处理信息" hidden>
+              <span id="fileName"></span><i data-i="info"></i>
+            </button>
+            <button id="geo" title="观测信息设置" aria-label="观测信息设置" hidden>
+              <i data-i="clock"></i><span>观测信息<span class="long">设置</span></span>
+            </button>
+          </div>
+          <div class="paneButtons" role="group" aria-label="显示与隐藏面板">
+            <button
+              class="icon"
+              id="toggleTray"
+              aria-controls="tray"
+              aria-expanded="false"
+              title="展开照片栏"
+              hidden
+            >
+              <i data-i="tray"></i>
+            </button>
+            <button
+              class="icon"
+              id="toggleInspector"
+              aria-controls="inspector"
+              aria-expanded="true"
+              title="收起调整栏"
+            >
+              <i data-i="sidebar"></i>
+            </button>
+          </div>
+          <button id="export" class="primary" title="导出图像" aria-label="导出图像" disabled>
+            <i data-i="download"></i><span>导出</span>
+          </button>
+        </div>
+        <div id="previewWindow" class="viewer">
+          <div id="stage">
+            <canvas id="photo" aria-label="月面照片，滚轮或双指缩放，拖动平移"></canvas>
+            <div id="compare" hidden>
+              <span>原图</span><span>效果</span>
+              <div
+                id="divider"
+                role="slider"
+                tabindex="0"
+                aria-label="对比分界线"
+                aria-valuemin="1"
+                aria-valuemax="99"
+              >
+                <i data-i="arrows"></i>
+              </div>
+            </div>
+            <div id="welcome">
+              <button id="startImport">
+                <i data-i="photos"></i><b>导入照片</b><span>或拖放到这里</span>
+              </button>
+              <small>RGB TIFF · PNG · JPEG</small>
+              <button
+                title="上海 · 2026-11-24 22:55（UTC+8）· 1024 × 993 实拍缩小版"
+                class="sub"
+                id="sample"
+              >
+                试用示例文件<i data-i="right"></i>
+              </button>
+            </div>
+            <button id="quick" class="primary" hidden>重试校色</button>
+            <div id="busy" role="status" hidden><b></b><span id="progress"></span></div>
+            <button id="toast" role="alert" hidden></button>
+            <span id="downloadStatus" role="status" hidden></span>
+          </div>
+          <section id="histogram" aria-label="RGB 直方图" hidden>
+            <div class="histHead" title="拖动移动直方图，双击空白处复位">
+              <button
+                id="foldHist"
+                title="折叠直方图"
+                aria-expanded="true"
+                aria-controls="histogramBody"
+              >
+                <i data-i="hist"></i><span>直方图</span>
+              </button>
+              <div id="histKeys" aria-label="直方图通道">
+                <button data-hist="1" aria-pressed="true" title="显示或隐藏红色通道">R</button>
+                <button data-hist="2" aria-pressed="true" title="显示或隐藏绿色通道">G</button>
+                <button data-hist="3" aria-pressed="true" title="显示或隐藏蓝色通道">B</button>
+              </div>
+
+              <button class="icon" id="hideHist" title="隐藏直方图，可从月亮菜单恢复">
+                <i data-i="close"></i>
+              </button>
+            </div>
+            <div id="histogramBody">
+              <canvas id="hist" role="img" aria-label="效果图的 RGB 直方图，忽略近黑天空"></canvas>
+              <button
+                class="histResize"
+                id="resizeHistLeft"
+                aria-label="从左下角调整直方图大小"
+                title="拖动调整大小，双击复位"
+              ></button>
+              <button
+                class="histResize"
+                id="resizeHist"
+                aria-label="从右下角调整直方图大小"
+                title="拖动调整大小，双击复位"
+              ></button>
+            </div>
+          </section>
+          <div class="bar">
+            <div class="zoom cluster" role="group" aria-label="缩放与窗口">
+              <button class="icon" id="minus" title="缩小"><i data-i="minus"></i></button>
+              <button id="percent" title="预览像素 1:1">100%</button>
+              <button class="icon" id="plus" title="放大"><i data-i="plus"></i></button
+              ><button class="icon" id="fit" title="适应窗口"><i data-i="fit"></i></button
+              ><button
+                class="icon"
+                id="expandPreview"
+                title="展开预览"
+                aria-controls="previewWindow"
+                aria-expanded="false"
+              >
+                <i data-i="enlarge"></i>
+              </button>
+            </div>
+            <div id="turn" class="cluster" role="group" aria-label="方向与镜像">
+              <button class="icon" id="direction" title="自动定向与旋转角度" data-popup="orientMenu">
+                <i data-i="compass"></i><i data-i="up"></i>
+              </button>
+              <button class="icon" id="left90" title="逆时针旋转 90°"><i data-i="left90"></i></button>
+              <button class="icon" id="right90" title="顺时针旋转 90°"><i data-i="right90"></i></button>
+              <button class="icon" id="flipX" title="左右镜像" aria-pressed="false">
+                <i data-i="flipX"></i>
+              </button>
+              <button class="icon" id="flipY" title="上下镜像" aria-pressed="false">
+                <i data-i="flipY"></i>
+              </button>
+            </div>
+            <div id="views" class="cluster" role="group" aria-label="预览方式">
+              <button
+                id="singleView"
+                data-view="after"
+                class="icon"
+                title="效果，点击查看原图"
+                aria-pressed="true"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="2.5" y="3.5" width="19" height="17" rx="2.5" />
+                  <circle cx="15.8" cy="8.3" r="2" fill="#ffcc70" stroke="none" />
+                  <path fill="#79acff" stroke="none" d="M4.3 16.8 10 10l7.5 8.8H4.3Z" />
+                  <path fill="#6be1ba" stroke="none" d="m11 18.8 5.2-6 3.5 4v2Z" />
+                </svg>
+              </button>
+              <button
+                id="compareView"
+                data-view="split"
+                class="icon"
+                title="滑动对比"
+                aria-pressed="false"
+              >
+                <i data-i="split"></i>
+              </button>
+            </div>
+          </div>
+        </div>
+        <section class="tray" id="tray" aria-label="照片" hidden>
+          <div id="strip" aria-label="照片列表"></div>
+          <button id="add" title="追加照片，保留当前照片和调整" aria-label="追加照片" hidden>
+            <i data-i="plus"></i><span>追加</span>
+          </button>
+          <span class="photoStatus"><b id="state"></b><small id="size"></small></span>
+        </section>
+      </section>
+      <aside id="inspector" aria-label="调整工具">
+        <div
+          id="inspectorResize"
+          role="separator"
+          tabindex="0"
+          aria-orientation="vertical"
+          aria-controls="inspector"
+          aria-label="调整栏宽度"
+          title="拖动调整宽度，双击恢复默认"
+        ></div>
+        <div class="gradeHead">
+          <label class="toggle"
+            ><input type="checkbox" id="gradeEnabled" role="switch" checked />应用后期</label
+          >
+          <button id="presetMenu" data-popup="gradeFiles" title="后期预设">
+            <i data-i="bookmark"></i><span>预设</span><i data-i="down"></i>
+          </button>
+          <span id="adjustScope" title="基础调整和后期会应用到整组照片" hidden></span>
+          <button id="undoGrade" title="撤销后期调整" class="icon"><i data-i="undo"></i></button>
+          <button id="redoGrade" title="重做后期调整" class="icon"><i data-i="redo"></i></button>
+          <button id="clearGrade" title="重置所有后期调整" class="icon">
+            <i data-i="reset"></i>
+          </button>
+          <button
+            id="editPanels"
+            class="icon"
+            title="编辑工具顺序"
+            aria-pressed="false"
+            aria-controls="adjustments"
+          >
+            <i data-i="sort"></i>
+          </button>
+        </div>
+        <div id="gradeHint" class="hint" hidden></div>
+        <div id="adjustments">
+          <section id="sourcePanel">
+            <h2>
+              <button class="fold" aria-expanded="true" aria-controls="sourcePanelBody">
+                <i data-i="right"></i>校色信息
+              </button>
+            </h2>
+            <div class="panelBody" id="sourcePanelBody">
+              <div id="multi" hidden>
+                <div class="seg" id="modes" aria-label="联合校色模式">
+                  <button data-model="surface">基础彩月</button
+                  ><button data-model="mixture">跨日期统一</button
+                  ><button data-model="contrast">近色保护</button>
+                </div>
+                <div id="purpose" class="hint"></div>
+              </div>
+              <div id="referenceName" class="hint" hidden></div>
+              <div id="position" role="status" hidden>
+                <div class="atlas" aria-hidden="true"><i id="pin"></i></div>
+                <div>
+                  <span id="sourceLocation"></span><strong id="coordinates"></strong
+                  ><span id="matchQuality"></span>
+                </div>
+              </div>
+              <div id="confidence" hidden role="status">
+                <div>
+                  <span>定位可信度 <b id="locTrust"></b></span>
+                  <span>校色可信度 <b id="colorTrust"></b></span>
+                </div>
+                <span id="trustReason"></span>
+              </div>
+              <button id="sourceDisc" class="sub" hidden>
+                <i data-i="layers"></i>
+                <span><small>已复用整月校色</small><b id="sourceName"></b></span>
+                <i data-i="right"></i>
+              </button>
+              <div id="fallback" class="hint" role="status" hidden></div>
+              <div id="calTools" hidden>
+                <button
+                  id="addParent"
+                  class="border"
+                  title="追加同一张整月原片，自动查找裁片位置并复用校色与方向"
+                  hidden
+                >
+                  <i data-i="plus"></i>追加整月原片
+                </button>
+                <button
+                  id="loadCal"
+                  class="border"
+                  title="选择同一拍摄条件下保存的整月参数 JSON，仅应用于本组的局部照片"
+                >
+                  <i data-i="open"></i><span id="calAction">载入整月参数</span>
+                </button>
+                <input type="file" accept=".json" id="calFile" hidden />
+                <button id="forgetCal" class="sub" hidden>改回自动</button>
+              </div>
+              <div id="calName" class="hint" hidden></div>
+            </div>
+          </section>
+          <section id="effects">
+            <h2>
+              <button class="fold" aria-expanded="true" aria-controls="effectsBody">
+                <i data-i="right"></i>效果预览
+              </button>
+              <button id="savePalette" class="sub" title="把当前通道、分级与颜色调整存为我的配色">
+                <i data-i="bookmark"></i>存为配色
+              </button>
+              <button
+                class="sub"
+                id="resetChannels"
+                title="恢复不反相和 RGB 顺序，保留配色及混色"
+                hidden
+              >
+                <i data-i="reset"></i>重置通道
+              </button>
+            </h2>
+            <div class="panelBody" id="effectsBody">
+              <button id="expandDeck" title="查看所有效果预览" aria-label="查看所有效果预览" disabled>
+                <canvas width="104" height="104" id="currentThumb" hidden></canvas>
+                <span
+                  ><b id="currentLook">等待导入照片</b
+                  ><small id="recipe">配色、反相、通道与混色</small></span
+                >
+                <i data-i="expand"></i>
+              </button>
+            </div>
+          </section>
+          <section id="edgePanel">
+            <h2>
+              <button class="fold" aria-expanded="true" aria-controls="edgePanelBody">
+                <i data-i="right"></i>月缘修复
+              </button>
+              <label class="toggle" title="启用月缘色边修复"
+                ><input type="checkbox" id="defringe" role="switch" aria-label="修复色边" checked
+              /></label>
+            </h2>
+            <div class="panelBody" id="edgePanelBody">
+              <div class="limb-line">
+                <label for="limbAlgorithm">修复方案</label>
+                <select id="limbAlgorithm" aria-label="月缘修复算法"></select>
+                <button id="checkEdge" class="sub" title="用原尺寸局部对比修复效果">
+                  对比预览<i data-i="right"></i>
+                </button>
+              </div>
+              <div id="limbHint" class="hint" hidden></div>
+            </div>
+          </section>
+          <section id="colorPanel">
+            <h2>
+              <button class="fold" aria-expanded="true" aria-controls="colorPanelBody">
+                <i data-i="right"></i>基础调整</button
+              ><button id="reset" class="sub" title="恢复基础滑块和拉伸选项，保留配色及后期">
+                <i data-i="reset"></i>重置
+              </button>
+            </h2>
+            <div class="panelBody" id="colorPanelBody">
+              <div class="hint" id="manualHint" hidden>完成校色后即可微调</div>
+              <fieldset id="manual">
+                <label class="toggle"
+                  >自动拉伸明度<input type="checkbox" id="stretch" role="switch" checked
+                /></label>
+                <div class="basicSlider">
+                  <label for="saturation">饱和度增益</label>
+                  <input
+                    id="saturation"
+                    type="range"
+                    min="0"
+                    max="12"
+                    step="0.1"
+                    value="6"
+                    title="双击滑块可单独复位"
+                  />
+                  <label class="valueEdit"
+                    ><input
+                      id="saturationOut"
+                      aria-label="饱和度增益数值"
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      max="12"
+                      inputmode="decimal"
+                    />×</label
+                  >
+                </div>
+                <div class="basicSlider">
+                  <label for="strength">校色强度</label>
+                  <input
+                    id="strength"
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="1"
+                    value="100"
+                    title="双击滑块可单独复位"
+                  />
+                  <label class="valueEdit"
+                    ><input
+                      id="strengthOut"
+                      aria-label="校色强度数值"
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="100"
+                      inputmode="decimal"
+                    />%</label
+                  >
+                </div>
+                <div class="basicSlider">
+                  <label for="sigma">色彩平滑</label>
+                  <input
+                    id="sigma"
+                    type="range"
+                    min="0"
+                    max="12"
+                    step="0.1"
+                    value="2.5"
+                    title="双击滑块可单独复位"
+                  />
+                  <label class="valueEdit"
+                    ><input
+                      id="sigmaOut"
+                      aria-label="色彩平滑数值"
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      max="12"
+                      inputmode="decimal"
+                    />px</label
+                  >
+                </div>
+                <label class="toggle" hidden
+                  >自适应色彩平滑<input id="autoSigma" type="checkbox" role="switch" checked
+                /></label>
+                <div class="hint" id="sigmaHint" hidden></div>
+              </fieldset>
+            </div>
+          </section>
+          <section id="tonePanel" class="gradePanel">
+            <h2>
+              <button class="fold" aria-expanded="true" aria-controls="tonePanelBody">
+                <i data-i="right"></i>明暗调整</button
+              ><button class="sub" id="resetTone" title="重置色阶和六项明暗调整">
+                <i data-i="reset"></i>重置
+              </button>
+            </h2>
+            <fieldset class="panelBody" id="tonePanelBody">
+              <div id="levels" role="group" aria-label="输入色阶">
+                <div id="levelTrack">
+                  <button
+                    type="button"
+                    class="levelMarker"
+                    role="slider"
+                    aria-label="黑场"
+                    title="黑场 · 双击复位"
+                  ></button>
+                  <button
+                    type="button"
+                    class="levelMarker"
+                    role="slider"
+                    aria-label="中间调"
+                    title="中间调 · 双击复位"
+                  ></button>
+                  <button
+                    type="button"
+                    class="levelMarker"
+                    role="slider"
+                    aria-label="白场"
+                    title="白场 · 双击复位"
+                  ></button>
+                </div>
+                <div class="levelFields">
+                  <span title="拖动上方的三个标记，或输入数值">色阶</span>
+                  <input
+                    id="levelBlack"
+                    type="number"
+                    step="1"
+                    min="0"
+                    max="254"
+                    aria-label="输入黑场"
+                    title="输入黑场"
+                  />
+                  <input
+                    id="levelGamma"
+                    type="number"
+                    step="0.01"
+                    min="0.1"
+                    max="3"
+                    aria-label="中间调伽马"
+                    title="中间调伽马"
+                  />
+                  <input
+                    id="levelWhite"
+                    type="number"
+                    step="1"
+                    min="1"
+                    max="255"
+                    aria-label="输入白场"
+                    title="输入白场"
+                  />
+                </div>
+              </div>
+              <div id="tonal"></div>
+            </fieldset>
+          </section>
+          <section id="curvePanel" class="gradePanel">
+            <h2>
+              <button class="fold" aria-expanded="true" aria-controls="curvePanelBody">
+                <i data-i="right"></i>曲线</button
+              ><button class="sub" id="resetCurve" title="重置当前曲线">
+                <i data-i="reset"></i>重置
+              </button>
+            </h2>
+            <fieldset class="panelBody" id="curvePanelBody">
+              <div id="curveChannels" class="seg" aria-label="曲线模式和通道">
+                <button data-line="regions" title="分区域调整明度">区域</button
+                ><button data-line="0" aria-pressed="true" title="明度点曲线">明度</button
+                ><button data-line="1">R</button><button data-line="2">G</button
+                ><button data-line="3">B</button>
+              </div>
+              <canvas
+                id="plot"
+                tabindex="0"
+                aria-label="曲线编辑器，单击加点，拖动调整，方向键移动选中点，双击或按删除键移除内部点"
+              ></canvas>
+              <div class="pointEdit">
+                <label>输入<input id="curveX" type="number" min="0" max="255" step="1" /></label>
+                <label>输出<input id="curveY" type="number" min="0" max="255" step="1" /></label>
+              </div>
+              <div id="regionSliders" hidden></div>
+            </fieldset>
+          </section>
+          <section id="mixerPanel" class="gradePanel">
+            <h2>
+              <button class="fold" aria-expanded="true" aria-controls="mixerPanelBody">
+                <i data-i="right"></i>通道混合器</button
+              ><button class="sub" id="resetMixer" title="重置全部三个输出通道的混合比例">
+                <i data-i="reset"></i>重置
+              </button>
+            </h2>
+            <fieldset class="panelBody" id="mixerPanelBody">
+              <div class="presetLine">
+                <label for="mixPreset">效果</label
+                ><select id="mixPreset" aria-label="混色效果">
+                  <option value="identity">不混色</option>
+                  <option value="gentle">弱化绿色</option>
+                  <option value="separate">色差增强</option>
+                  <option value="rotate">三色混合</option>
+                  <option value="violet">青紫</option>
+                  <option value="silver">银灰</option>
+                  <option value="custom" disabled>自定义混色</option></select
+                ><button id="compareMixers" class="sub" title="并排预览六种混色方案">
+                  对比<i data-i="right"></i>
+                </button>
+              </div>
+              <div class="seg" id="outputRow" aria-label="选择输出通道">
+                <button data-ch="0">输出 R</button
+                ><button data-ch="1" aria-pressed="true">输出 G</button
+                ><button data-ch="2">输出 B</button>
+              </div>
+              <div id="mixInputs"></div>
+              <div class="rowSum">
+                <label><input id="lockSum" type="checkbox" checked />自动补足至 100%</label
+                ><span id="sum"></span>
+              </div>
+              <div id="formula"></div>
+            </fieldset>
+          </section>
+          <section id="balancePanel" class="gradePanel">
+            <h2>
+              <button class="fold" aria-expanded="true" aria-controls="balancePanelBody">
+                <i data-i="right"></i>色彩平衡
+              </button>
+              <button class="sub" id="resetBalance" title="重置色彩平衡">
+                <i data-i="reset"></i>重置
+              </button>
+            </h2>
+            <fieldset class="panelBody" id="balancePanelBody">
+              <div class="seg" id="balanceZone" role="group" aria-label="调整色调范围"></div>
+              <div id="balanceInputs"></div>
+              <label class="toggle"
+                >保持明度<input type="checkbox" id="keepLuma" role="switch" checked
+              /></label>
+            </fieldset>
+          </section>
+          <section id="wheelPanel" class="gradePanel">
+            <h2>
+              <button class="fold" aria-expanded="true" aria-controls="wheelPanelBody">
+                <i data-i="right"></i>颜色分级
+              </button>
+              <button class="sub" id="resetWheel" title="重置颜色分级">
+                <i data-i="reset"></i>重置
+              </button>
+            </h2>
+            <fieldset class="panelBody" id="wheelPanelBody">
+              <div id="wheelViews" class="seg" role="group" aria-label="色轮视图"></div>
+              <div id="wheelGroup" role="group" aria-label="分区调色"></div>
+              <button type="button" id="wheelReadout" aria-expanded="false" aria-controls="wheelInputs">
+                <span id="wheelZone"></span><span id="wheelValues"></span><i data-i="down"></i>
+              </button>
+              <div id="wheelInputs" hidden></div>
+              <div id="wheelBlend"></div>
+            </fieldset>
+          </section>
+          <section id="hslPanel" class="gradePanel">
+            <h2>
+              <button class="fold" aria-expanded="true" aria-controls="hslPanelBody">
+                <i data-i="right"></i>颜色混合器
+              </button>
+              <button class="sub" id="resetHsl" title="重置颜色混合器">
+                <i data-i="reset"></i>重置
+              </button>
+            </h2>
+            <fieldset class="panelBody" id="hslPanelBody">
+              <div id="hueBands" role="group" aria-label="选择目标颜色"></div>
+              <div id="hslInputs"></div>
+            </fieldset>
+          </section>
+        </div>
+      </aside>
+    </main>
+    <div class="flyout" id="moreMenu" hidden>
+      <button id="toggleHist" aria-controls="histogram">
+        <i data-i="hist"></i><span>隐藏直方图</span>
+      </button>
+      <button id="resetLayout"><i data-i="reset"></i>恢复默认布局与工具顺序</button>
+      <button id="saveCal" title="保存颜色、明度基准和灰度定位缩略图，供同条件局部使用" hidden>
+        <i data-i="download"></i>保存整月参数
+      </button>
+      <hr />
+      <a href="/advanced.html" target="_blank" rel="noopener"
+        ><i data-i="layers"></i>专业单图与采样检查<i data-i="external"></i
+      ></a>
+      <a href="/lab.html" target="_blank" rel="noopener"
+        ><i data-i="lab"></i>联合校准研究<i data-i="external"></i
+      ></a>
+    </div>
+    <div class="flyout" id="gradeFiles" aria-label="后期预设" hidden>
+      <button id="saveLook" title="保存当前配色、通道与色彩调整">
+        <i data-i="bookmark"></i>存为我的配色
+      </button>
+      <button id="manageLooks"><i data-i="tune"></i>管理我的配色</button>
+      <button id="loadGrade" title="载入配色、基础调整、月缘修复和各项后期参数">
+        <i data-i="open"></i>载入后期预设
+      </button>
+      <button id="saveGrade" title="保存配色、基础调整、月缘修复和各项后期参数">
+        <i data-i="download"></i>保存后期预设
+      </button>
+      <input type="file" id="gradeFile" accept=".json" hidden />
+    </div>
+    <div class="flyout" id="orientMenu" hidden>
+      <div class="directionRow">
+        <div id="orientation" role="radiogroup" aria-label="自动定向" class="seg"></div>
+      </div>
+      <div id="manualRotation">
+        <div class="angle">
+          <label for="rotationSlider">旋转</label>
+          <input
+            id="rotationSlider"
+            type="range"
+            min="-360"
+            max="360"
+            step="any"
+            value="0"
+            aria-label="旋转角度"
+            title="从原图旋转，取消自动定向。双击归零，方向键微调 0.1°"
+          />
+          <label class="valueEdit"
+            ><input
+              id="rotation"
+              type="number"
+              min="-360"
+              max="360"
+              step="any"
+              value="0"
+              aria-label="旋转角度（度）"
+              title="相对原图，正值顺时针，负值逆时针"
+            />°</label
+          >
+
+          <button id="turnReset" class="icon" title="重置方向，清除手动旋转与镜像">
+            <i data-i="reset"></i>
+          </button>
+        </div>
+      </div>
+    </div>
+    <template id="exportOptions">
+      <div id="exportScope" class="seg" role="group" aria-label="导出范围" hidden>
+        <button type="button" value="all" aria-pressed="true" id="allPhotos"></button>
+        <button type="button" value="current" aria-pressed="false">仅当前照片</button>
+      </div>
+      <p id="outputName"></p>
+      <div id="formats" role="radiogroup" aria-label="图像格式">
+        <label
+          ><input type="radio" name="format" value="tiff" checked /><b>TIFF</b
+          ><span>16 位 sRGB</span></label
+        >
+        <label><input type="radio" name="format" value="png" /><b>PNG</b><span>16 位 sRGB</span></label>
+        <label
+          ><input type="radio" name="format" value="linear" /><b>线性 TIFF</b
+          ><span>16 位 RGB</span></label
+        >
+      </div>
+      <p id="exportHint" hidden></p>
+      <div id="exportData">
+        <button type="button" class="sub" id="saveReport">
+          <i data-i="download"></i>处理报告 JSON
+        </button>
+        <button type="button" class="sub" id="saveSites" hidden>
+          <i data-i="download"></i>共同位置 CSV
+        </button>
+      </div>
+    </template>
+    <dialog id="setupWindow" aria-labelledby="setupTitle">
+      <form id="setupForm">
+        <h2 id="setupTitle" title="拖动标题栏移动窗口">
+          <i data-i="tune"></i>自动校色设置
+          <button id="resetSingle" type="button" class="sub" title="复位校色设置，移除参考图">
+            <i data-i="reset"></i>复位
+          </button>
+          <button type="button" class="icon" id="closeSetup" title="关闭">
+            <i data-i="close"></i>
+          </button>
+        </h2>
+        <div id="setupDetails"></div>
+        <div class="actions">
+          <button type="button" id="cancelSetup">取消</button>
+          <button type="submit" class="primary" id="applySetup">应用并校色</button>
+        </div>
+      </form>
+    </dialog>
+    <template id="singleOptions">
+      <div class="single-form">
+        <div class="settings-line">
+          <label
+            >原图输入曲线
+            <select name="encoding">
+              <option value="auto">自动识别</option>
+              <option value="linear">线性 RGB</option>
+              <option value="srgb">sRGB</option>
+            </select>
+          </label>
+          <label
+            >亮度梯度
+            <select name="gradient">
+              <option value="auto">自动平衡</option>
+              <option value="full">完整补偿</option>
+              <option value="off">关闭</option>
+            </select>
+          </label>
+        </div>
+        <div class="settings-line">
+          <label class="toggle"
+            >通道对齐<input type="checkbox" name="auto_align" role="switch" checked
+          /></label>
+          <label class="toggle"
+            >天光扣除<input type="checkbox" name="remove_sky" role="switch" checked
+          /></label>
+          <label class="toggle"
+            >暗月海保护<input type="checkbox" name="protect" role="switch" checked
+          /></label>
+          <label class="toggle"
+            >空间校正<input type="checkbox" name="spatial" role="switch" checked
+          /></label>
+        </div>
+        <label class="toggle"
+          >内置 LROC 地貌匹配<input name="use_anchor" type="checkbox" role="switch" checked
+        /></label>
+        <div class="reference-file">
+          <button type="button" class="border" id="refOpen">选择参考图</button>
+          <span id="refDescription"></span
+          ><input type="file" id="refFile" accept=".tif,.tiff,.png,.jpg,.jpeg" hidden />
+          <button type="button" class="sub" id="refRemove">移除</button>
+        </div>
+        <fieldset id="refOptions" hidden>
+          <label
+            >参考图输入曲线
+            <select name="ref_encoding">
+              <option value="auto">自动识别</option>
+              <option value="linear">线性 RGB</option>
+              <option value="srgb">sRGB</option>
+            </select>
+          </label>
+          <label
+            >参考区域
+            <select name="ref_crop">
+              <option value="full">整张</option>
+              <option value="left">左半幅</option>
+              <option value="right">右半幅</option>
+            </select>
+          </label>
+          <label
+            >参考图当地时间（可选）<input
+              name="time"
+              type="datetime-local"
+              step="1"
+              min="2000-01-01T00:00"
+              max="2050-12-31T23:59:59"
+          /></label>
+          <label
+            >UTC 偏移<input
+              name="tz"
+              value="+08:00"
+              pattern="(?:[+]|-)(?:0[0-9]|1[0-9]|2[0-3]):[0-5][0-9]"
+              required
+          /></label>
+          <label
+            >纬度 °N<input
+              name="ref_lat"
+              type="number"
+              step="any"
+              min="-90"
+              max="90"
+              value="31.23"
+              required
+          /></label>
+          <label
+            >经度 °E<input
+              name="ref_lon"
+              type="number"
+              step="any"
+              min="-180"
+              max="180"
+              value="121.47"
+              required
+          /></label>
+        </fieldset>
+      </div>
+    </template>
+    <dialog id="modal" aria-labelledby="title">
+      <form id="form">
+        <h2>
+          <span id="title"></span>
+
+          <button type="button" id="restoreDraft" class="sub" title="还原打开窗口时的选择">
+            <i data-i="reset"></i>还原
+          </button>
+          <button type="button" class="icon" id="close" title="关闭"><i data-i="close"></i></button>
+        </h2>
+        <div id="details"></div>
+        <div class="actions">
+          <span id="galleryStatus" role="status"></span>
+          <button id="cancel" type="button">取消</button
+          ><button id="confirm" class="primary" type="submit">确定</button>
+        </div>
+      </form>
+    </dialog>
+    <div id="drop" hidden>松开以导入照片</div>
+  </body>
+</html>
