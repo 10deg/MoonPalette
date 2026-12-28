@@ -14,10 +14,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	root, err := appRoot(self)
-	if err != nil {
-		return err
-	}
+	root := filepath.Dir(self)
 	dir := filepath.Join(root, "app", "runtime")
 	args := []string{"-B", "-X", "utf8", "-m", "moonpalette.desktop"}
 	for _, arg := range os.Args[1:] {

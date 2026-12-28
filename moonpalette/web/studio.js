@@ -179,7 +179,7 @@ algorithmSelect.onchange = () => {
   $('defringe').checked = true;
   edit();
 };
-const defaults = { stretch: true, saturation: 6, strength: 1, sigma: 2.5 };
+const defaults = { moon_only: false, stretch: true, saturation: 6, strength: 1, sigma: 2.5 };
 const sliders = ['saturation', 'strength', 'sigma'];
 const timed = (mode) => ['zenith', 'celestial'].includes(mode);
 const pressed = (id) => $(id).getAttribute('aria-pressed') === 'true';
@@ -351,16 +351,18 @@ $('turnReset').onclick = () => {
   turnEdit();
 };
 
+let lunarOnly = false, sigmaBase = defaults.sigma;
 const renderControls = () => ({
   palette: look,
   limb_mode: limbMode,
   defringe: !postOnly() && $('defringe').checked,
   invert,
   order,
+  moon_only: lunarOnly,
   stretch: $('stretch').checked,
   saturation: +$('saturation').value,
   strength: $('strength').value / 100,
-  sigma: +$('sigma').value,
+  sigma: sigmaBase,
   auto_sigma: $('autoSigma').checked,
 });
 const appearance = () => ({
@@ -379,8 +381,59 @@ const geo = (p) => ({
   ...(p.elevation ? { elevation: p.elevation } : {}),
 });
 const singleDisc = () => !!active() && !multi() && !postOnly() && !isCrop();
+// Ordinary photos keep their synchronized controls. Individual lunar discs
+// each own a look, including the paused grade and its undo/redo stacks.
+const sharedLook = new Map();
+function discBank(photo) {
+  photo.discBanks ??= {};
+  return (photo.discBanks[inputMode] ??= {});
+}
+function currentLook() {
+  const look = discLook({ ...discAnalysis, ...active()?.setup?.settings, ...renderControls() });
+  look.grade = post.value();
+  return { look, history: post.snapshot() };
+}
+function saveTarget() {
+  const p = active();
+  if (p?.moon_index > 0) discBank(p)[p.moon_index] = currentLook();
+  else sharedLook.set(inputMode, currentLook());
+}
+function restoreTarget() {
+  const p = active();
+  if (!p) return;
+  if (!sharedLook.has(inputMode)) sharedLook.set(inputMode, currentLook());
+  const common = sharedLook.get(inputMode);
+  const state = p.moon_index > 0 ? discBank(p)[p.moon_index] ?? common : common;
+  if (p.moon_index >= 0 && p.setup) {
+    for (const key of Object.keys(discAnalysis)) p.setup.settings[key] = state.look[key];
+  }
+  restore(state.look);
+  post.resume(state.history);
+}
+function discOptions() {
+  if (!multi()) {
+    const p = active();
+    return p?.moon_index > 0 ? { moon_edits: inactiveDiscs(discBank(p), p.moon_index) } : {};
+  }
+  const edits = {};
+  const common = sharedLook.get(inputMode)?.look;
+  if (active()?.moon_index > 0 && common) {
+    edits.shared = { ...common };
+    for (const key of Object.keys(discAnalysis)) delete edits.shared[key];
+  }
+  photos.forEach((p, j) => {
+    if (!(p.moon_index > 0)) return;
+    const bank = discBank(p);
+    // Live controls (including momentary previews) apply to the active ID.
+    const look = j === index ? discLook(p.setup?.settings ?? {}) : bank[p.moon_index]?.look ?? common;
+    edits[j] = { ...look, moon_edits: inactiveDiscs(bank, p.moon_index) };
+  });
+  return Object.keys(edits).length ? { disc_settings: edits } : {};
+}
 const options = () => ({
   ...appearance(),
+  ...discOptions(),
+  ...(!multi() && active()?.moon_index >= 0 ? { moon_index: active().moon_index } : {}),
   ...(!multi() && active() ? geo(active()) : {}),
   ...(singleDisc() ? active().setup?.settings : {}),
 });
@@ -406,8 +459,11 @@ function restore(values = postOnly() ? { ...defaults, stretch: false, saturation
     if ('defringe' in values) $('defringe').checked = values.defringe;
   }
   if (values.palette) look = values.palette;
+  if ('moon_only' in values && !(values.moon_index >= 0)) lunarOnly = values.moon_only;
+  $('moonOnly').checked = lunarOnly || active()?.moon_index >= 0;
   $('stretch').checked = values.stretch;
   $('autoSigma').checked = values.auto_sigma ?? true;
+  sigmaBase = values.sigma;
   for (const key of sliders) $(key).value = values[key] * (key === 'strength' ? 100 : 1);
   labels();
 }
@@ -422,6 +478,28 @@ let view = 'after',
 const stage = $('stage'),
   photo = $('photo'),
   divider = $('divider');
+const picker = new DiscPicker(stage, selectMoon, draw);
+function selectMoon(number) {
+  const p = active();
+  if (number === p?.moon_index || !p?.report?.detected_moons || !ready()) return;
+  const previous = p.moon_index;
+  return task(number ? '正在处理月盘 ' + number : '正在统一处理月盘', async () => {
+    if (setupWindow.open) closeSetup();
+    saveTarget();
+    p.moon_index = number;
+    restoreTarget();
+    try {
+      // Batch fits carry one independent target per file. Rebuild them
+      // together so no other photograph inherits the selected ID.
+      await render(multi(), changed);
+      if (multi()) modeState.clear();
+    } catch (error) {
+      p.moon_index = previous;
+      restoreTarget();
+      throw error;
+    }
+  });
+}
 // Floating menus stay inside the current window, even with the inspector below the canvas.
 let trigger;
 function closePopup(focus = false) {
@@ -974,6 +1052,7 @@ function draw() {
   });
 }
 function paint(wheelPreview) {
+  picker.panels = [];
   if (!active()) return;
   const { before } = active();
   const after = wheelPreview || active().after;
@@ -1010,6 +1089,7 @@ function paint(wheelPreview) {
     if (radians) ctx.rotate(radians);
     if (reflect) ctx.scale(-1, 1);
     ctx.drawImage(img, -iw / 2, -ih / 2, iw, ih);
+    picker.draw(ctx, [-iw / 2, -ih / 2, iw, ih], x + clip, y, x + width, y + height);
     ctx.restore();
   }
   if (!after || view !== 'after') panel(before, 0, 0);
@@ -1177,6 +1257,9 @@ function downloaded(message) {
 function controls() {
   post.controls(ready(), busy);
   const blocked = busy || updating || !!timer || post.auditioning();
+  picker.sync(active()?.report, active()?.discMap, blocked);
+  $('moonOnly').disabled = active()?.moon_index >= 0;
+  $('moonOnly').checked = lunarOnly || active()?.moon_index >= 0;
   orientationControls(blocked);
   for (const b of document.querySelectorAll(
     '#import,#add,#addParent,#quick,#geo,#sourceDisc,#modes button,.thumb button',
@@ -1206,15 +1289,16 @@ function controls() {
     $('sigma').parentElement.hidden =
     $('stretch').parentElement.hidden =
       postOnly();
-  $('autoSigma').parentElement.hidden = !partial() || !!calibration || !!active()?.report?.source_match;
-  const factor = active()?.report?.pose?.chroma_scale || 1;
-  $('sigmaHint').hidden =
-    !active()?.report?.pose?.km_per_pixel ||
-    !$('autoSigma').checked ||
-    $('autoSigma').parentElement.hidden;
-  $('sigmaHint').textContent =
-    '自适应半径 ' + Math.min(12, factor * +$('sigma').value).toFixed(1) + ' px';
-  $('sigmaHint').title = '按月面尺度调整平滑半径，关闭自适应后使用滑块设定值。';
+  const smoothing = active()?.report?.smoothing;
+  const auto = !postOnly() && !!smoothing && $('autoSigma').checked;
+  $('autoSigma').parentElement.hidden = postOnly() || !smoothing;
+  $('sigma').disabled = $('sigmaOut').disabled = auto;
+  $('sigma').value = auto ? Math.min(12, sigmaBase * smoothing.scale).toFixed(1) : sigmaBase;
+  $('sigmaHint').hidden = !auto;
+  if (auto) $('sigmaHint').textContent =
+    '月盘约 ' + Math.round(smoothing.diameter_px) + ' px · 高频补偿 ×' +
+    smoothing.sharpening_gain.toFixed(2) + ' · 关闭自适应可手动调整';
+  labels();
   $('export').disabled = blocked || !ready();
   $('info').disabled = !active() || blocked;
   $('checkEdge').disabled = $('resetChannels').disabled = blocked || !ready();
@@ -1224,6 +1308,16 @@ function controls() {
   algorithmSelect.title = limbModes[limbMode];
   const optics = active()?.report?.optics;
   const edgeReport = active()?.report;
+  const count = edgeReport?.selected_moons;
+  const lunar = [];
+  if (edgeReport?.monochrome) lunar.push('黑白素材');
+  if (edgeReport?.eclipse) lunar.push(edgeReport.eclipse === 'blood' ? '疑似血月' : '疑似月偏食');
+  if (edgeReport?.detected_moons && active()?.moon_index)
+    lunar.push('当前月盘 ' + active().moon_index + ' · 已处理 ' + count + ' / ' + edgeReport.detected_moons);
+  else if ($('moonOnly').checked && count != null)
+    lunar.push(count ? '已识别 ' + count + ' 个月盘' : '无法确认月面，保留原图');
+  $('moonStatus').hidden = !lunar.length;
+  $('moonStatus').textContent = lunar.join(' · ');
   $('limbHint').textContent =
     edgeReport?.settings?.defringe && !edgeReport.limb_arc
       ? '未确认受光外月缘，本张已跳过修复。'
@@ -1371,8 +1465,9 @@ function status() {
   $('state').textContent = state;
   $('fileName').textContent = p.name;
   $('info').title = [p.name, $('size').textContent, state, '查看处理信息'].join(' · ');
-  $('adjustScope').hidden = !ready() || !multi();
-  $('adjustScope').textContent = '同步 ' + photos.length + ' 张';
+  const linked = photos.filter((photo) => !(photo.moon_index > 0)).length;
+  $('adjustScope').hidden = !ready() || (linked < 2 && !(p.moon_index > 0));
+  $('adjustScope').textContent = p.moon_index > 0 ? '月盘 ' + p.moon_index : '同步 ' + linked + ' 张';
   $('manualHint').textContent = '校色后可调整，成片可选「仅后期」';
   controls();
   effects.sync();
@@ -1433,7 +1528,10 @@ function film() {
     button.onclick = () => {
       closePopup();
       const choosePhoto = () => {
+        const separate = active()?.moon_index > 0 || p.moon_index > 0;
+        if (separate) saveTarget();
         index = i;
+        if (separate) restoreTarget();
         for (const [j, c] of [...$('strip').children].entries())
           c.firstChild.setAttribute('aria-pressed', j === index);
         status();
@@ -1464,8 +1562,10 @@ function film() {
       remove.setAttribute('aria-label', remove.title);
       remove.innerHTML = icon('close');
       remove.onclick = () => {
+        saveTarget();
         photos.splice(i, 1);
         index = Math.min(index - (i < index ? 1 : 0), photos.length - 1);
+        restoreTarget();
         if (!multi()) panes.showTray(false);
         invalidate(false);
         quick();
@@ -1508,6 +1608,7 @@ function invalidate(resetBasic = true) {
   if (!photos.includes(referencePhoto) || discs().length < 2) referencePhoto = null;
   if (!canCombine()) model = 'surface';
   if (resetBasic) restore();
+  if (!sharedLook.has(inputMode)) sharedLook.set(inputMode, currentLook());
   film();
   status();
   fit();
@@ -1550,6 +1651,7 @@ async function image(src) {
 }
 const local = { time: '', tz: '+08:00', lat: 31.23, lon: 121.47, elevation: 0 };
 function resetPhotoGroup() {
+  sharedLook.clear();
   setDirection();
   post.clear();
   look = 'neutral';
@@ -1601,15 +1703,21 @@ function openFiles(files, append, keepActive = false) {
   return task('正在读取照片', async () => {
     const next = append && !active()?.sample ? [...photos] : [];
     const start = next.length;
+    let postRequested = postOnly();
     if ([...next.map((p) => p.file), ...files].reduce((s, f) => s + f.size, 0) > 640 * 1024 ** 2)
       throw Error('照片合计超过 640 MiB，请分批导入');
     for (const file of files) {
       $('progress').textContent = '读取照片 ' + (next.length - start + 1) + ' / ' + files.length;
       const data = await (await request('inspect', {}, file)).json();
+      if (!(await confirmEclipse(file, data))) return;
+      const choice = await processingChoice(file, data, postRequested, start + files.length > 1);
+      if (!choice) return;
+      postRequested = choice.post;
       next.push({
         ...local,
         ...data,
-        ...captureTime(file.name, local.tz),
+        moon_index: choice.moon_index,
+        ...(data.capture || captureTime(file.name, local.tz)),
         framing: data.framing ?? (data.suggest_partial ? 'partial' : 'full'),
         legacy: !data.framing,
         before: await image(data.before),
@@ -1618,8 +1726,11 @@ function openFiles(files, append, keepActive = false) {
       });
     }
     if (!start) resetPhotoGroup();
+    else saveTarget();
+    if (postRequested && !postOnly()) useMode('post');
     photos = next;
     if (!keepActive) index = start;
+    if (start) restoreTarget();
     closePopup();
     if (start < 2) panes.showTray(multi());
     invalidate(!start);
@@ -1670,8 +1781,9 @@ const framesCache = new Map();
 function remember(key, frames) {
   const pixels = (items) =>
     items.reduce(
-      (sum, { after, before }) =>
-        sum + after.width * after.height + (before ? before.width * before.height : 0),
+      (sum, { after, before, discMap }) =>
+        sum + after.width * after.height + (before ? before.width * before.height : 0) +
+        (discMap ? discMap.width * discMap.height : 0),
       0,
     );
   framesCache.delete(key);
@@ -1701,7 +1813,7 @@ async function render(first, revision, chosen = index, pin = null) {
       path = 'joint/fit?film=1&algorithm=' + (canCombine() ? model : 'surface') + '&index=' + chosen;
       body = new Blob(photos.map((p) => p.file));
       if (!postOnly() && referencePhoto) path += '&reference=' + photos.indexOf(referencePhoto);
-      rows = photos.map((p) => ({ ...geo(p), size: p.file.size }));
+      rows = photos.map((p) => ({ ...geo(p), size: p.file.size, moon_index: p.moon_index }));
     }
   } else {
     path = first ? (active().sample ? 'demo' : 'open') : 'preview';
@@ -1723,6 +1835,7 @@ async function render(first, revision, chosen = index, pin = null) {
         after: await image(r.after),
         proxy: r.proxy,
         before: r.before ? await image(r.before) : null,
+        discMap: r.disc_map ? await image(r.disc_map) : null,
         report: r.report,
       })),
     );
@@ -1745,6 +1858,7 @@ async function render(first, revision, chosen = index, pin = null) {
     p.proxy = frames[i].proxy;
     p.after = frames[i].after;
     p.report = frames[i].report;
+    p.discMap = frames[i].discMap;
     if (first && !postOnly()) p.framing = p.report.settings.mode;
     const thumb = $('strip').children[i].firstElementChild;
     thumb.querySelector('small').textContent = caption(p);
@@ -1799,9 +1913,15 @@ $('inputMode').onclick = (e) => {
   if (!next || next === inputMode || busy || updating || timer) return;
   const previous = inputMode,
     snapshot = modeSnapshot();
+  const perDisc = photos.some((p) => p.moon_index > 0);
+  if (perDisc) saveTarget();
   if (ready()) modeState.set(previous, snapshot);
   const saved = modeState.get(next);
   useMode(next, saved);
+  if (perDisc) {
+    if (!sharedLook.has(inputMode)) post.clear();
+    restoreTarget();
+  }
   if (!active()) {
     controls();
     return;
@@ -1818,6 +1938,7 @@ $('inputMode').onclick = (e) => {
       await render(first, changed);
     } catch (err) {
       useMode(previous, snapshot);
+      if (perDisc) restoreTarget();
       modeState.delete(previous);
       throw err;
     }
@@ -1874,6 +1995,8 @@ $('modes').onclick = (e) => {
 };
 // Coalesce slider input. Never show or export an older response as a newer edit.
 function edit(input) {
+  if (input?.target === $('moonOnly')) lunarOnly = $('moonOnly').checked;
+  if (input?.target === $('sigma') || input === $('sigmaOut')) sigmaBase = +$('sigma').value;
   labels();
   if (!ready()) {
     updateAction();
@@ -1925,7 +2048,7 @@ async function refresh() {
     status();
   }
 }
-for (const key of [...sliders, 'stretch', 'defringe', 'autoSigma']) $(key).oninput = edit;
+for (const key of [...sliders, 'stretch', 'defringe', 'autoSigma', 'moonOnly']) $(key).oninput = edit;
 for (const key of sliders) {
   const range = $(key),
     field = $(key + 'Out');
@@ -2244,17 +2367,34 @@ $('setupSingle').onclick = () => {
     field('gradient').disabled = !!ref;
   }
   $('refOpen').onclick = () => $('refFile').click();
-  $('refFile').onchange = () => {
+  $('refFile').onchange = async () => {
     if ($('refFile').files.length) {
-      ref = $('refFile').files[0];
-      const found = captureTime(ref.name, local.tz);
+      const file = $('refFile').files[0];
+      $('applySetup').disabled = true;
+      let found;
+      try {
+        found = await fileCapture(file, local.tz);
+      } catch (error) {
+        if (fields[0].isConnected) {
+          $('applySetup').disabled = false;
+          $('refFile').value = '';
+          notify(error.message);
+        }
+        return;
+      }
+      if (!fields[0].isConnected || file !== $('refFile').files[0]) return;
+      $('applySetup').disabled = false;
+      ref = file;
       field('time').value = found?.time || '';
       field('tz').value = found?.tz || local.tz;
+      field('ref_lat').value = found?.lat ?? local.lat;
+      field('ref_lon').value = found?.lon ?? local.lon;
       showReference();
     }
   };
   $('refRemove').onclick = () => {
     ref = null;
+    $('applySetup').disabled = false;
     $('refFile').value = '';
     showReference();
   };
@@ -2290,6 +2430,12 @@ $('info').onclick = () => {
   if (p.timeSource) row('时间来源', p.timeSource);
   if (p.time) row('观测地点', locationLabel(p) + ' · ' + p.elevation + ' m');
   if (!r) return;
+  if (r.monochrome) row('原片颜色', '黑白素材');
+  if (r.detected_moons) row('选中月盘', p.moon_index ? '月盘 ' + p.moon_index : '全部统一处理');
+  if (!postOnly() && r.settings.mode !== 'partial')
+    row('色度平滑', r.chroma_sigma_px.toFixed(2) + ' px · ' +
+      (r.smoothing && r.settings.auto_sigma ? '自适应' : '固定'));
+  if (r.protected_footer_rows) row('自动遮罩', '已保护底部水印（' + r.protected_footer_rows + ' 行）');
   if (!postOnly()) row('自动识别', frameName(p));
   if (joined()) {
     row('选择的模式', models[joint.algorithm]);
@@ -2425,12 +2571,18 @@ function save(blob, filename) {
   downloaded('已生成 ' + (ext === 'TIF' ? 'TIFF' : ext));
   setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
-function exportFile(fmt, group = false) {
+function exportExt(fmt, photo) {
+  if (fmt === 'cutout' || fmt === 'original') fmt = photo.report.cutout_format;
+  return fmt === 'png' || fmt === 'mask' ? 'png' : 'tif';
+}
+function exportFile(fmt, group = false, scope = 'merged') {
   const data = fmt === 'report' || fmt === 'csv';
   task(data ? '正在生成数据文件' : '正在渲染原始尺寸图像', async () => {
     const config = options();
     const chosen = index;
     const variant =
+      (!group && active().moon_index > 0 ?
+        (scope === 'current' ? '_moon' + active().moon_index : '_' + scope) : '') +
       (postOnly() ? '_post' : partial() ? '_partial' : '') +
       (post.modified() ? '_edit' : '') +
       (order === 'RGB' && invert === 'none' ? '' : '_' + order + '_' + invert) +
@@ -2445,20 +2597,23 @@ function exportFile(fmt, group = false) {
       save(await (await request('joint/csv', config)).blob(), 'consensus.csv');
     } else {
       const path = group ? 'joint/archive' : multi() ? 'joint/export' : 'export';
-      const blob = await (await request(path + '?index=' + chosen + '&fmt=' + fmt, config)).blob();
+      const blob = await (await request(path + '?index=' + chosen + '&fmt=' + fmt + '&scope=' + scope, config)).blob();
       save(
         blob,
         group
           ? 'MoonPalette_' + look + variant + '.zip'
-          : stem + (fmt === 'linear' ? '_linear' : '') + (fmt === 'png' ? '.png' : '.tif'),
+          : scope === 'separate' ? stem + '_' + fmt + '.zip'
+          : stem + (['png', 'tiff'].includes(fmt) ? '' : '_' + fmt) + '.' + exportExt(fmt, photos[chosen]),
       );
     }
   });
 }
 $('export').onclick = () => {
-  let group = multi();
+  const individual = active().moon_index > 0;
+  let group = multi() && !individual;
+  let selection = 'merged';
   const format = () => $('form').elements.namedItem('format').value;
-  modal('导出图像', '导出', () => exportFile(format(), group));
+  modal('导出图像', '导出', () => exportFile(format(), group, group ? 'merged' : selection));
   dialog.classList.add('exporting');
   details.append($('exportOptions').content.cloneNode(true));
   for (const el of details.querySelectorAll('[data-i]')) el.innerHTML = icon(el.dataset.i);
@@ -2468,6 +2623,13 @@ $('export').onclick = () => {
   const refresh = () => {
     const fmt = format();
     const p = active();
+    const separate = !group && selection === 'separate';
+    $('discExport').hidden = $('discExportHint').hidden = !individual || group;
+    $('discExportHint').textContent = separate
+      ? '每个月盘独立保存为透明图或蒙版，保留原尺寸与位置。未选过的月盘保留原样。'
+      : selection === 'current'
+        ? '只应用月盘 ' + p.moon_index + ' 的调整。其他月盘在成片中保留原样。'
+        : '成片保留全部调整。蒙版和透明图包含已选过的月盘。';
     const sizes = new Set(photos.map((photo) => photo.report.orientation.output_size.join(' × ')));
     const size =
       group && sizes.size !== 1 ? '各自输出尺寸' : p.report.orientation.output_size.join(' × ') + ' px';
@@ -2475,9 +2637,21 @@ $('export').onclick = () => {
     const hint = $('exportHint');
     hint.hidden = !(fmt === 'linear' && ($('stretch').checked || post.modified()));
     hint.textContent = '线性输出仍包含已启用的明度拉伸和后期调整。';
-    $('confirm').textContent = group ? '导出 ZIP' : fmt === 'png' ? '导出 PNG' : '导出 TIFF';
+    if (fmt === 'cutout' || fmt === 'original') {
+      hint.hidden = false;
+      hint.textContent = '保留画布和当前方向，TIFF 原片导出 TIFF，其他照片导出 PNG。';
+    }
+    $('confirm').textContent = group || separate ? '导出 ZIP' : exportExt(fmt, p) === 'png' ? '导出 PNG' : '导出 TIFF';
   };
+  for (const button of $('discExport').children) {
+    button.onclick = () => {
+      selection = button.value;
+      for (const item of $('discExport').children) item.setAttribute('aria-pressed', item === button);
+      refresh();
+    };
+  }
   for (const button of scope.children) {
+    button.setAttribute('aria-pressed', (button.value === 'all') === group);
     button.onclick = () => {
       group = button.value === 'all';
       for (const item of scope.children) item.setAttribute('aria-pressed', item === button);

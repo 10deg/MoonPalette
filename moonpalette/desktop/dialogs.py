@@ -11,6 +11,7 @@ from PySide6 import QtWidgets as W
 
 from .. import APP_NAME, __version__
 from ..core import ORDERS
+from ..eclipse import NOTES
 from .document import (
     ALGORITHMS,
     COLOR,
@@ -21,6 +22,7 @@ from .document import (
     NEGATIVES,
     PALETTES,
     SIDES,
+    Photo,
     apply_recipe,
     capture,
     recipe,
@@ -536,6 +538,8 @@ def observations(host, direction=None, algorithm=None):
         if read:
             add(head, button("从文件名读取", kind="link", fn=lambda x=read, c=clock: c.set(x)))
         add(entry, head, row("拍摄时间", clock))
+        if photo.capture_source:
+            add(entry, label("来自 " + photo.capture_source, "muted"))
         fields = []
         place = box()
         for title, lo, hi, value in [
@@ -543,7 +547,7 @@ def observations(host, direction=None, algorithm=None):
             ("经度 °E", -180, 180, photo.lon),
             ("海拔 m", -500, 10000, photo.elevation),
         ]:
-            v = Spin(lo, hi, 4 if hi < 181 else 0, 0.01 if hi < 181 else 1, width=0)
+            v = Spin(lo, hi, 6 if hi < 181 else 0, 0.01 if hi < 181 else 1, width=0)
             v.set(value)
             v.setAccessibleName(title)
             fields.append(v)
@@ -585,7 +589,17 @@ def observations(host, direction=None, algorithm=None):
                     clock.time.setFocus()
                     raise ValueError("当前定向或联合校色需要拍摄时间")
                 lat, lon, elev = [v.value() for v in fields]
-                photos.append(replace(s.photos[i], when=when, lat=lat, lon=lon, elevation=elev))
+                photo = s.photos[i]
+                source = (
+                    photo.capture_source
+                    if (when, lat, lon) == (photo.when, photo.lat, photo.lon)
+                    else ""
+                )
+                photos.append(
+                    replace(
+                        photo, when=when, lat=lat, lon=lon, elevation=elev, capture_source=source
+                    )
+                )
         except ValueError as exc:
             error.setText(f"第 {i + 1} 张   {exc}")
             return
@@ -646,7 +660,7 @@ def setup(host):
     remove = button("移除", kind="small")
     options = box(True, "sheet", 10, 8)
     ref_time = TimeEdit(scene.cfg.ref_when)
-    lat, lon = Spin(-90, 90, 4, 0.01, width=0), Spin(-180, 180, 4, 0.01, width=0)
+    lat, lon = Spin(-90, 90, 6, 0.01, width=0), Spin(-180, 180, 6, 0.01, width=0)
     add(
         options,
         row("输入曲线", choices["ref_encoding"]),
@@ -674,7 +688,10 @@ def setup(host):
         path, _ = W.QFileDialog.getOpenFileName(d, "选择参考图", "", IMAGES)
         if path:
             ref = Path(path)
-            ref_time.set(capture(path))
+            photo = Photo.open(ref)
+            ref_time.set(photo.when)
+            lat.set(photo.lat)
+            lon.set(photo.lon)
             update_ref()
 
     def clear():
@@ -736,15 +753,94 @@ def setup(host):
     present(d)
 
 
+def confirm_blood_moon(host, warning):
+    d = popup(host, "疑似血月", 390)
+    picture = W.QLabel()
+    picture.setAlignment(Qt.AlignCenter)
+    picture.setPixmap(thumbnail(warning.preview, 346, 232))
+    name = label(warning.key[0].name)
+    name.setTextFormat(Qt.PlainText)
+    name.setWordWrap(True)
+    text = label(NOTES["blood"] + " 低空或偏暖的照片也可能触发提示。是否继续处理？")
+    text.setWordWrap(True)
+    add(d, picture, name, text)
+    actions(d, "继续处理")
+    confirmed = d.exec() == W.QDialog.Accepted
+    d.deleteLater()
+    return confirmed
+
+
+def import_choice(host, warning):
+    multi = warning.count > 1
+    title = f"检测到 {warning.count} 个月盘" if multi else "检测到黑白素材"
+    d = popup(host, title, 422)
+    picture = W.QLabel()
+    picture.setAlignment(Qt.AlignCenter)
+    picture.setPixmap(thumbnail(warning.preview, 388, 230))
+    name = label(warning.key[0].name)
+    name.setTextFormat(Qt.PlainText)
+    name.setWordWrap(True)
+    if multi:
+        prompt = "全部统一处理会对所有月盘使用同一组参数。逐个处理会分别记住每个月盘的调整，支持合并成片或逐盘导出。"
+    else:
+        prompt = "这张照片没有可用的色差信息，彩月增强无法恢复原始颜色。是否切换到仅后期，直接调整明暗和色调？"
+        if len(host.scene.photos) > 1:
+            prompt += " 切换会应用于工作区的所有照片。"
+    text = label(prompt)
+    text.setWordWrap(True)
+    add(d, picture, name, text)
+    other = button("全部统一处理" if multi else "继续彩月处理", fn=lambda: d.done(2))
+    actions(d, "逐个处理" if multi else "切换到仅后期", extra=other)
+    result = d.exec()
+    d.deleteLater()
+    return {1: 1, 2: 0}.get(result)
+
+
 def export_dialog(host):
     d = popup(host, "导出图像", 362)
     fmt = combo(
-        dict(tiff="TIFF  ·  16 位 sRGB", linear="TIFF  ·  16 位线性 RGB", png="PNG  ·  16 位 sRGB")
+        dict(
+            tiff="TIFF  ·  16 位 sRGB",
+            linear="TIFF  ·  16 位线性 RGB",
+            png="PNG  ·  16 位 sRGB",
+            mask="月面蒙版  ·  16 位 PNG",
+            cutout="处理后月亮  ·  透明底",
+            original="原片月亮  ·  透明底",
+        )
     )
-    scope = Segment({0: "当前照片", 1: f"全部 {len(host.scene.photos)} 张  ·  ZIP"}, lambda _: None)
+    individual = host.scene.photos[host.index].moon_index > 0
+    target = combo({"": "合并到原图", "separate-": "逐盘导出 · ZIP", "current-": "仅当前月盘"})
+    target.setAccessibleName("月盘导出方式")
+    target_row = row("月盘导出", target)
+    explanation = label("", "muted")
+    explanation.setWordWrap(True)
+
+    def update_scope(*_):
+        show = individual and not scope.key
+        target_row.setVisible(show)
+        explanation.setVisible(show)
+        if target.currentData() == "separate-":
+            text = "每个月盘独立保存为透明图或蒙版，保留原尺寸与位置。未选过的月盘保留原样。"
+        elif target.currentData() == "current-":
+            text = "只应用当前月盘的调整。其他月盘在成片中保留原样。"
+        else:
+            text = "成片保留画面中的全部调整。蒙版和透明图包含已选过的月盘。"
+        explanation.setText(text)
+
+    scope = Segment({0: "当前照片", 1: f"全部 {len(host.scene.photos)} 张  ·  ZIP"}, update_scope)
     if len(host.scene.photos) > 1:
         add(d, scope)
+    add(d, target_row, explanation)
+    target.currentIndexChanged.connect(update_scope)
+    update_scope()
     add(d, row("图像格式", fmt))
+    tip = label("透明底保留画布，TIFF 原片导出 TIFF，其余导出 PNG。", "muted")
+    tip.setWordWrap(True)
+    tip.hide()
+    fmt.currentIndexChanged.connect(
+        lambda: tip.setVisible(fmt.currentData() in ("original", "cutout"))
+    )
+    add(d, tip)
 
     def export(kind):
         d.accept()
@@ -753,7 +849,12 @@ def export_dialog(host):
     other = add(box(), button("处理报告", kind="link", fn=lambda: export("report")))
     if host.frame.joint.get("indices"):
         add(other, button("联合数据", kind="link", fn=lambda: export("csv")))
-    actions(d, "导出…", lambda: export(("zip-" if scope.key else "") + fmt.currentData()), other)
+    actions(
+        d,
+        "导出…",
+        lambda: export(("zip-" if scope.key else target.currentData()) + fmt.currentData()),
+        other,
+    )
     present(d)
 
 
@@ -765,6 +866,7 @@ def information(host, index, doc):
     size = doc.get("size", [])
     method = {
         "lroc": "LROC 月面匹配",
+        "standard": "亮区统计标准化",
         "post": "仅后期",
         "partial": "局部独立校色",
         "reference": "参考图",
@@ -778,6 +880,32 @@ def information(host, index, doc):
         ("通道顺序", s.cfg.order),
     ]:
         add(d, row(name, label(str(value))))
+    if doc.get("monochrome"):
+        add(d, row("原片颜色", label("黑白素材")))
+    if doc.get("detected_moons"):
+        number = doc["settings"]["moon_index"]
+        add(d, row("选中月盘", label(f"月盘 {number}" if number else "全部统一处理")))
+    if s.cfg.mode != "post":
+        tag = "自适应" if doc.get("smoothing") and s.cfg.auto_sigma else "固定"
+        add(d, row("色度平滑", label(f"{doc['chroma_sigma_px']:.2f} px · {tag}")))
+    if p.capture_source:
+        add(d, row("观测来源", label(p.capture_source)))
+        latitude = f"{abs(p.lat):.6f}° {'N' if p.lat >= 0 else 'S'}"
+        longitude = f"{abs(p.lon):.6f}° {'E' if p.lon >= 0 else 'W'}"
+        add(d, row("观测地点", label(f"{latitude}   {longitude}")))
+    if doc.get("pose"):
+        pose = doc["pose"]
+        add(
+            d,
+            row(
+                "地标定位",
+                label(f"{pose['inliers']} 个地标 · 残差中位数 {pose['median_px']:.2f} px"),
+            ),
+        )
+    if doc.get("eclipse"):
+        add(d, row("月食检查", label("疑似血月" if doc["eclipse"] == "blood" else "疑似月偏食")))
+    if doc.get("protected_footer_rows"):
+        add(d, row("自动遮罩", label(f"已保护底部水印（{doc['protected_footer_rows']} 行）")))
     if index in host.frame.joint.get("indices", ()):
         add(d, row("联合校色", label(ALGORITHMS[s.algorithm])))
     orientation = doc["orientation"]

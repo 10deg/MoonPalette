@@ -27,19 +27,23 @@ function invalidate(){
   controls();
 }
 $('add').onclick=()=>$('files').click();
-$('files').onchange=()=>{
+$('files').onchange=()=>task('正在读取观测信息',async()=>{
   for(const file of $('files').files){
     const row=$('entry').content.firstElementChild.cloneNode(true);
     row.querySelector('b').textContent=file.name;row.querySelector('b').title=file.name;
-    const time=captureTime(file.name);
-    if(time){const [when,zone]=row.querySelectorAll('input');when.value=time.time;zone.value=time.tz;when.title=time.timeSource}
+    const time=await fileCapture(file);
+    if(time){
+      const [when,zone,lat,lon]=row.querySelectorAll('input');
+      when.value=time.time;zone.value=time.tz;when.title=time.timeSource;
+      if(time.lat!=null){lat.value=time.lat;lon.value=time.lon}
+    }
     const item={file,row};
     row.querySelector('button').onclick=()=>{files=files.filter(x=>x!==item);row.remove();invalidate()};
     row.oninput=invalidate;
     files.push(item);$('rows').append(row);
   }
   $('files').value='';invalidate();
-};
+});
 async function request(path,data){
   const headers={'X-Token':token,'X-Settings':JSON.stringify({saturation:+$('gain').value,stretch:$('stretch').checked,palette:$('palette').value})};
   if(data)headers['X-Observations']=JSON.stringify(data);

@@ -9,6 +9,7 @@
     <link rel="stylesheet" href="/grading.css" />
     <link rel="stylesheet" href="/controls.css" />
     <script defer src="/capture.js"></script>
+    <script defer src="/disc-picker.js"></script>
     <script defer src="/grading.js"></script>
     <script defer src="/effects.js"></script>
     <script defer src="/studio.js"></script>
@@ -101,7 +102,7 @@
               <button id="startImport">
                 <i data-i="photos"></i><b>导入照片</b><span>或拖放到这里</span>
               </button>
-              <small>RGB TIFF · PNG · JPEG</small>
+              <small>RGB / 灰度 · TIFF · PNG · JPEG</small>
               <button
                 title="上海 · 2026-11-24 22:55（UTC+8）· 1024 × 993 实拍缩小版"
                 class="sub"
@@ -374,6 +375,10 @@
             <div class="panelBody" id="colorPanelBody">
               <div class="hint" id="manualHint" hidden>完成校色后即可微调</div>
               <fieldset id="manual">
+                <label class="toggle" title="只对识别的月面应用校色和后期，保留天空和前景">
+                  仅处理月亮<input type="checkbox" id="moonOnly" role="switch" />
+                </label>
+                <div class="hint" id="moonStatus" hidden></div>
                 <label class="toggle"
                   >自动拉伸明度<input type="checkbox" id="stretch" role="switch" checked
                 /></label>
@@ -424,7 +429,7 @@
                   >
                 </div>
                 <div class="basicSlider">
-                  <label for="sigma">色彩平滑</label>
+                  <label for="sigma">色度平滑</label>
                   <input
                     id="sigma"
                     type="range"
@@ -437,7 +442,7 @@
                   <label class="valueEdit"
                     ><input
                       id="sigmaOut"
-                      aria-label="色彩平滑数值"
+                      aria-label="色度平滑数值"
                       type="number"
                       step="0.1"
                       min="0"
@@ -447,7 +452,7 @@
                   >
                 </div>
                 <label class="toggle" hidden
-                  >自适应色彩平滑<input id="autoSigma" type="checkbox" role="switch" checked
+                  >自适应色度平滑<input id="autoSigma" type="checkbox" role="switch" checked
                 /></label>
                 <div class="hint" id="sigmaHint" hidden></div>
               </fieldset>
@@ -706,6 +711,12 @@
         <button type="button" value="all" aria-pressed="true" id="allPhotos"></button>
         <button type="button" value="current" aria-pressed="false">仅当前照片</button>
       </div>
+      <div id="discExport" class="seg" role="group" aria-label="月盘导出方式" hidden>
+        <button type="button" value="merged" aria-pressed="true">合并到原图</button>
+        <button type="button" value="separate" aria-pressed="false">逐盘导出 ZIP</button>
+        <button type="button" value="current" aria-pressed="false">仅当前月盘</button>
+      </div>
+      <p id="discExportHint" hidden></p>
       <p id="outputName"></p>
       <div id="formats" role="radiogroup" aria-label="图像格式">
         <label
@@ -717,6 +728,9 @@
           ><input type="radio" name="format" value="linear" /><b>线性 TIFF</b
           ><span>16 位 RGB</span></label
         >
+        <label><input type="radio" name="format" value="mask" /><b>月面蒙版</b><span>16 位 PNG</span></label>
+        <label><input type="radio" name="format" value="cutout" /><b>处理后月亮</b><span>透明底</span></label>
+        <label><input type="radio" name="format" value="original" /><b>原片月亮</b><span>透明底</span></label>
       </div>
       <p id="exportHint" hidden></p>
       <div id="exportData">

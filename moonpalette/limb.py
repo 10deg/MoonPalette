@@ -4,12 +4,7 @@ import cv2
 import numpy as np
 
 from . import limb_reference
-
-
-def silhouette(body):
-    # Do not treat dark craters or gaps surrounded by lunar terrain as sky.
-    contours, _ = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    return cv2.drawContours(np.zeros_like(body), contours, -1, 1, cv2.FILLED)
+from .analysis import silhouette as silhouette
 
 
 def width(frame, sigma, diameter=None):

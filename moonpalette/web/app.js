@@ -24,14 +24,18 @@ document.querySelectorAll('[data-icon]').forEach(el=>{
   el.innerHTML='<svg viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="'+icons[el.dataset.icon]+'"/></svg>';
   if(el.parentNode.title)el.parentNode.setAttribute('aria-label',el.parentNode.title);
 });
-const sliders=['strength','sigma','saturation'], settings=['defringe','limb_mode','order','invert','palette','stretch','encoding','ref_encoding','auto_align','remove_sky','use_anchor','ref_crop','protect','spatial','gradient',...sliders];
+const sliders=['strength','sigma','saturation'], settings=['moon_only','auto_sigma','defringe','limb_mode','order','invert','palette','stretch','encoding','ref_encoding','auto_align','remove_sky','use_anchor','ref_crop','protect','spatial','gradient',...sliders];
 const emptyPosition={when:'',ref_when:'',lat:31.23,lon:121.47,ref_lat:31.23,ref_lon:121.47};
 let position={...emptyPosition};
 const cfg=()=>({...position,...Object.fromEntries(settings.map(k=>[k,$(k).type==='checkbox'?$(k).checked:sliders.includes(k)?+$(k).value:$(k).value]))});
-const methods={lroc:'LROC 共同地貌',standard:'亮区统计标准化',landmarks:'共同地貌匹配',distribution:'整体分布匹配'};
+const methods={post:'仅后期',lroc:'LROC 共同地貌',standard:'亮区统计标准化',landmarks:'共同地貌匹配',distribution:'整体分布匹配'};
 let token='',report=null,source='2026-11-24 · 实拍示例.png',reference='',demo=true;
 let view='split',split=.5,zoom=1,dx=0,dy=0,showMask=false,before,after,mask;
 const stage=$('stage'),photo=$('photo'),divider=$('divider');
+let discMap, discEdits = {};
+const picker=new DiscPicker(stage,n=>{
+  if(!pending&&report&&n!==report.settings.moon_index)refresh('preview',null,n);
+},draw);
 function draw(){
   if(!before)return;
   const w=stage.clientWidth,h=stage.clientHeight,dpr=window.devicePixelRatio||1;
@@ -49,6 +53,8 @@ function draw(){
     ctx.drawImage(after,...bounds);ctx.restore();
   }
   if(showMask)ctx.drawImage(mask,...bounds);
+  picker.panels=[];
+  picker.draw(ctx,bounds,0,0,w,h);
   $('ratio').textContent=Math.round(100*scale)+'%';
   divider.style.left=(100*split)+'%';
   divider.setAttribute('aria-valuenow',Math.round(100*split));
@@ -104,7 +110,8 @@ function updateValues(){
   $('limbHelp').hidden=$('limb_mode').closest('label').hidden=!$('defringe').checked;
   $('limbHelp').textContent=$('limb_mode').selectedOptions[0].dataset.help;
   for(const k of sliders)$(k).style.setProperty('--fill',100*$(k).value/$(k).max+'%');
-  $('sigmaOut').value=(+$('sigma').value).toFixed(1)+' px';
+  const factor=$('auto_sigma').checked ? report?.smoothing?.scale ?? 1 : 1;
+  $('sigmaOut').value=Math.min(12,+$('sigma').value*factor).toFixed(1)+' px';
   $('strengthOut').value=Math.round(100*$('strength').value)+'%';
   $('saturationOut').value=(+$('saturation').value).toFixed(1)+' ×';
 }
@@ -136,8 +143,18 @@ let pending=false,dirty=false,timer,locked=false;
 function lock(state){
   locked=state;
   for(const el of document.querySelectorAll('aside button,aside input,aside select,#open,#demoBadge'))el.disabled=state;
+  const post=report?.settings.mode==='post';
+  const multiple=!!report?.detected_moons;
+  $('moon_only').disabled=state||multiple;
+  if(multiple)$('moon_only').checked=true;
+  $('sigma').disabled=state||$('auto_sigma').checked;
+  if(post)for(const key of ['strength','sigma','auto_sigma','stretch','quick','spatial','gradient','protect',
+      'reference','refopen','auto_align','remove_sky','use_anchor','defringe','limb_mode','geo'])$(key).disabled=true;
+  $('sourceStatus').hidden=!report?.monochrome;
+  $('sourceStatus').textContent=post?'黑白素材 · 仅后期':'黑白素材 · 无法恢复原始颜色';
+  picker.sync(report,discMap,state);
 }
-async function refresh(path='preview',file=null){
+async function refresh(path='preview',file=null,target=null){
   if(locked)return;
   if(pending){
     if(path==='preview'){dirty=true;return}
@@ -149,6 +166,15 @@ async function refresh(path='preview',file=null){
   $('export').disabled=true;
   const indicator=setTimeout(()=>{$('busy').textContent='正在校色…';$('busy').hidden=false},240);
   const values=cfg();
+  if(!opening&&report){
+    values.moon_index=target??report.settings.moon_index;
+    values.mode=report.settings.mode;
+    if(target!==null){
+      discEdits[report.settings.moon_index]={look:discLook(values)};
+      Object.assign(values,discEdits[target]?.look??discEdits.initial.look);
+    }
+    values.moon_edits=inactiveDiscs(discEdits,values.moon_index);
+  }
   if(opening||path==='reference'){
     if(opening)Object.assign(values,defaults,{palette:$('palette').value,saturation:path==='demo'?6:1});
     else Object.assign(values,{ref_encoding:'auto',ref_when:'',ref_crop:'full',palette:'neutral',stretch:false,saturation:1});
@@ -156,17 +182,29 @@ async function refresh(path='preview',file=null){
   if(path==='demo')Object.assign(values,{
     when:demoCapture.time+demoCapture.tz,lat:demoCapture.lat,lon:demoCapture.lon
   });
-  if(file&&(path==='open'||path==='reference')){
-    const found=captureTime(file.name);
-    values[path==='open'?'when':'ref_when']=found?found.time+found.tz:'';
-  }
   if(path==='standard')Object.assign(values,{saturation:demo?6:1,ref_when:'',ref_crop:'full'});
   try{
+    if(file&&(path==='open'||path==='reference')){
+      const info=await inspectFile(file), key=path==='open'?'':'ref_';
+      if(path==='open'){
+        const choice=await processingChoice(file,info,false);
+        if(!choice)throw Error('已取消导入');
+        values.moon_index=choice.moon_index;
+        if(choice.post)Object.assign(values,{mode:'post',saturation:1,stretch:false,defringe:false,palette:'neutral'});
+      }
+      const found=info.capture||captureTime(file.name);
+      values[key+'when']=found?found.time+found.tz:'';
+      for(const axis of ['lat','lon'])values[key+axis]=found?.[axis]??emptyPosition[key+axis];
+    }
     const data=await (await request(path,values,file)).json();
     const images=await Promise.all([image(data.after),data.before?image(data.before):before,data.mask?maskLayer(data.mask):mask]);
+    discMap=data.disc_map?await image(data.disc_map):null;
     [after,before,mask]=images;token=data.token;report=data.report;
-    if(change)restore(values);
+    picker.sync(report,discMap,true);
+    if(change||target!==null)restore(values);
+    updateValues();
     if(opening){
+      discEdits={initial:{look:discLook(values)}};
       demo=path==='demo';source=demo?'2026-11-24 · 实拍示例.png':file.name;split=.5;view='split';
       $('name').textContent=source;$('name').title=source;$('demoBadge').hidden=!demo;
       $('meta').textContent=report.size.join(' × ')+'  ·  '+({uint16:'16 bit',uint8:'8 bit',float32:'32 bit'}[report.dtype]);
@@ -198,6 +236,7 @@ async function refresh(path='preview',file=null){
     notify(err.message,9000);
   }finally{
     clearTimeout(indicator);$('busy').hidden=true;pending=false;lock(false);
+    draw();
     $('export').disabled=!report;
     if(dirty)refresh();
   }
@@ -229,19 +268,27 @@ $('demoBadge').onclick=()=>refresh('demo');
 window.ondragover=e=>{e.preventDefault();$('drop').hidden=false};
 window.ondragleave=e=>{if(!e.relatedTarget)$('drop').hidden=true};
 window.ondrop=e=>{e.preventDefault();$('drop').hidden=true;if(e.dataTransfer.files.length)refresh('open',e.dataTransfer.files[0])};
-$('export').onclick=()=>$('menu').hidden=!$('menu').hidden;
-document.addEventListener('click',e=>{if(!$('export').contains(e.target))$('menu').hidden=true});
+$('export').onclick=()=>{
+  $('discExport').hidden=!(report?.settings.moon_index>0);
+  $('discExport').value='merged';
+  $('menu').hidden=!$('menu').hidden;
+};
+document.addEventListener('click',e=>{if(!$('export').contains(e.target)&&!$('discExport').contains(e.target))$('menu').hidden=true});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')$('menu').hidden=true});
 $('menu').onclick=async e=>{
   const b=e.target.closest('button');
   if(!b||!report||pending||$('export').disabled)return;
   const fmt=b.dataset.fmt;
+  const scope=fmt==='json'?'merged':$('discExport').value;
   lock(true);$('export').disabled=true;$('busy').hidden=false;$('busy').textContent='准备导出…';
   try{
     const blob=fmt==='json'?new Blob([JSON.stringify({...report,source,reference},null,2)],{type:'application/json'}):
-      await (await request('export?fmt='+fmt,report.settings)).blob();
+      await (await request('export?fmt='+fmt+'&scope='+scope,report.settings)).blob();
     const link=document.createElement('a');
-    link.href=URL.createObjectURL(blob);link.download=source.replace(/\.[^.]+$/,'')+'_palette'+(fmt==='linear'?'_linear':'')+'.'+(['tiff','linear'].includes(fmt)?'tif':fmt);
+    const type=['original','cutout'].includes(fmt)?report.cutout_format:fmt;
+    const ext=scope==='separate'?'zip':type==='json'?'json':['png','mask'].includes(type)?'png':'tif';
+    const suffix=scope==='current'?'_moon'+report.settings.moon_index:scope==='separate'?'_separate':'';
+    link.href=URL.createObjectURL(blob);link.download=source.replace(/\.[^.]+$/,'')+'_palette'+suffix+(['json','png','tiff'].includes(fmt)?'':'_'+fmt)+'.'+ext;
     link.click();setTimeout(()=>URL.revokeObjectURL(link.href),60000);
   }catch(err){notify(err.message)}finally{lock(false);$('export').disabled=false;$('busy').hidden=true}
 };

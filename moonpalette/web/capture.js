@@ -10,6 +10,84 @@ const demoCapture = Object.freeze({
   timeSource: '实拍示例观测记录',
 });
 
+// Confirm each suspect exposure before replacing the active workspace.
+function importChoice(file, data, id, title, description, choices) {
+  const dialog = document.createElement('dialog');
+  dialog.id = id;
+  dialog.className = 'importCheck';
+  dialog.setAttribute('aria-labelledby', 'importTitle');
+  dialog.innerHTML = '<strong id="importTitle"></strong><img alt="处理前原图"><b></b><p></p><div></div>';
+  dialog.querySelector('strong').textContent = title;
+  dialog.querySelector('img').src = data.before;
+  dialog.querySelector('b').textContent = file.name;
+  dialog.querySelector('p').textContent = description;
+  const actions = dialog.querySelector('div');
+  for (const [value, text] of Object.entries({ cancel: '取消', ...choices })) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = text;
+    button.onclick = () => dialog.close(value);
+    actions.append(button);
+  }
+  actions.firstChild.autofocus = true;
+  actions.lastChild.className = 'primary';
+  document.body.append(dialog);
+  const result = new Promise((resolve) => {
+    dialog.onclose = () => {
+      dialog.remove();
+      resolve(dialog.returnValue || 'cancel');
+    };
+  });
+  dialog.showModal();
+  return result;
+}
+
+async function confirmEclipse(file, data) {
+  if (data.eclipse !== 'blood') return true;
+  const action = await importChoice(file, data, 'eclipseCheck', '疑似血月',
+    '自动校色和饱和度增强可能改变月食原有的红色。低空或偏暖的照片也可能触发提示。是否继续处理？',
+    { continue: '继续处理' });
+  return action === 'continue';
+}
+
+async function processingChoice(file, data, post, batch = false) {
+  if (data.monochrome && !post) {
+    const choice = await importChoice(file, data, 'monoCheck', '检测到黑白素材',
+      '这张照片没有可用的色差信息，彩月增强无法恢复原始颜色。是否切换到仅后期，直接调整明暗和色调？' +
+        (batch ? ' 切换会应用于工作区的所有照片。' : ''),
+      { color: '继续彩月处理', post: '切换到仅后期' });
+    if (choice === 'cancel') return null;
+    post = choice === 'post';
+  }
+  let moon_index = -1;
+  if (data.detected_moons > 1) {
+    const choice = await importChoice(file, data, 'discCheck', '检测到 ' + data.detected_moons + ' 个月盘',
+      '全部统一处理会对所有月盘使用同一组参数。逐个处理会分别记住每个月盘的调整，支持合并成片或逐盘导出。',
+      { all: '全部统一处理', single: '逐个处理' });
+    if (choice === 'cancel') return null;
+    moon_index = choice === 'single' ? 1 : 0;
+  }
+  return { post, moon_index };
+}
+
+// Specialist pages and reference pickers use the same preflight as the studio.
+async function inspectFile(file) {
+  const response = await fetch('/inspect', {
+    method: 'POST',
+    headers: { 'X-Settings': '{}' },
+    body: file,
+  });
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error || '无法读取照片');
+  if (!await confirmEclipse(file, data)) throw Error('已取消处理疑似血月照片');
+  return data;
+}
+
+async function fileCapture(file, localOffset = '+08:00') {
+  const data = await inspectFile(file);
+  return data.capture || captureTime(file.name, localOffset);
+}
+
 // Parse wall time without consulting the browser's locale or time zone.
 // WinJUPOS timestamps are universal time, with a decimal fraction of a minute.
 function captureTime(filename, localOffset = '+08:00') {

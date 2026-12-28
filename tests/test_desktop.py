@@ -539,3 +539,161 @@ def test_native_detail_preview_matches_applied_frame(desktop):
     wait()
     assert w.scene.enabled and w.scene.cfg.grade.contrast == 18
     assert detail == qimage(w.frame.after)
+
+
+def test_blood_moon_requires_confirmation_before_fit(desktop, tmp_path):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QAbstractButton
+
+    from moonpalette.files import encode, linear, load
+
+    app, w, wait = desktop
+    w.sample()
+    wait()
+    scene, frame = w.scene, w.frame
+    blood = tmp_path / "blood.tif"
+    rgb = linear(load(DEMO).raw, "srgb") * np.float32([0.31, 0.076, 0.029])
+    blood.write_bytes(encode(np.rint(rgb * 65535).astype("uint16"), "tiff"))
+    clicked = []
+
+    def choose(text):
+        dialog = app.activeModalWidget()
+        if not dialog:
+            QTimer.singleShot(20, lambda: choose(text))
+            return
+        clicked.append((dialog.windowTitle(), text))
+        next(b for b in dialog.findChildren(QAbstractButton) if b.text() == text).click()
+
+    for button in ["取消", "继续处理"]:
+        QTimer.singleShot(20, lambda: choose(button))
+        w.open_files([blood])
+        wait()
+        assert clicked[-1] == ("疑似血月", button)
+        if button == "取消":
+            assert w.scene is scene and w.frame is frame
+            assert blood not in w.engine.decoded
+        else:
+            assert w.frame.report["eclipse"] == "blood"
+            w.inspector.moon_only.click()
+            wait()
+            assert w.frame.report["selected_moons"] == 1
+    assert len(clicked) == 2
+
+
+def test_choose_disc_on_rotated_canvas_and_return_to_all(desktop, tmp_path):
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QAbstractButton
+
+    from moonpalette.core import Processor
+    from moonpalette.files import linear
+    from tools.observation_cases import Observation
+
+    app, w, wait = desktop
+    p = Processor.from_files(DEMO)
+    p.prepare(DEFAULT)
+    pose = p.model["pose"]
+    source = Observation(
+        linear(p.raw, p.encoding), np.array(pose["transform"])[:, 2], pose["radius_px"]
+    )
+    path = tmp_path / "three.tif"
+    tifffile.imwrite(path, source.generate("multiple", True).image, photometric="rgb")
+    titles = []
+
+    def choose():
+        d = app.activeModalWidget()
+        if not d:
+            QTimer.singleShot(20, choose)
+            return
+        titles.append(d.windowTitle())
+        next(b for b in d.findChildren(QAbstractButton) if b.text() == "逐个处理").click()
+
+    QTimer.singleShot(20, choose)
+    w.open_files([path])
+    wait()
+    assert titles == ["检测到 3 个月盘"]
+    assert w.frame.report["settings"]["moon_index"] == 1
+    assert w.frame.report["selected_moons"] == 1
+    assert not w.inspector.moon_only.isEnabled()
+    assert w.inspector.adaptive.isChecked() and not w.inspector.sigma.isEnabled()
+    w.change(rotation=90, flip_x=True, saturation=2, sigma=4.1, auto_sigma=False)
+    w.grade(brightness=22)
+    wait()
+    first = w.frame.after.copy()
+    viewer = w.viewer
+    viewer.scale(1.1)
+    assert viewer.show_discs() and len(viewer.markers) == 3
+    center = viewer.markers[2]
+    move = center - viewer.offset
+    move.setX(move.x() - viewer.before.width() / 2)
+    move.setY(move.y() - viewer.before.height() / 2)
+    pos = viewer.panes()[0].center() + move * (viewer.zoom * viewer.base_scale())
+    QTest.mouseClick(viewer, Qt.LeftButton, pos=pos.toPoint())
+    wait()
+    assert w.frame.report["settings"]["moon_index"] == 2
+    assert w.scene.cfg.grade.brightness == 0 and w.scene.cfg.saturation == DEFAULT.saturation
+    assert w.scene.cfg.auto_sigma and w.scene.cfg.rotation == 90
+    w.grade(brightness=-18)
+    wait()
+    second = w.frame.after.copy()
+    ids = w.frame.labels
+    np.testing.assert_array_equal(second[ids == 1], first[ids == 1])
+    assert not np.array_equal(second[ids == 2], first[ids == 2])
+    np.testing.assert_array_equal(second[ids == 3], w.frame.before[ids == 3])
+    w.select_moon(1)
+    wait()
+    assert w.scene.cfg.saturation == 2 and w.scene.cfg.grade.brightness == 22
+    assert not w.scene.cfg.auto_sigma and w.scene.cfg.sigma == 4.1
+    np.testing.assert_array_equal(w.frame.after, second)
+    w.select_moon(2)
+    wait()
+    assert w.scene.cfg.grade.brightness == -18
+    viewer.overlay_toggle.click()
+    assert not viewer.show_discs()
+    w.select_moon(0)
+    wait()
+    assert w.frame.report["selected_moons"] == 3 and not viewer.show_discs()
+    w.undo()
+    wait()
+    assert w.frame.report["settings"]["moon_index"] == 2
+    np.testing.assert_array_equal(w.frame.after, second)
+    archive = tmp_path / "discs.zip"
+    w.engine.export(w.scene, 0, archive, "separate-mask")
+    with ZipFile(archive) as z:
+        assert z.namelist() == [f"three_moon{i}.png" for i in (1, 2, 3)]
+
+
+def test_mono_import_decisions(desktop, tmp_path):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QAbstractButton
+
+    from moonpalette.files import load
+
+    app, w, wait = desktop
+    w.sample()
+    wait()
+    scene = w.scene
+    decisions = []
+
+    def respond(text):
+        d = app.activeModalWidget()
+        if not d:
+            QTimer.singleShot(20, lambda: respond(text))
+            return
+        decisions.append((d.windowTitle(), text))
+        next(b for b in d.findChildren(QAbstractButton) if b.text() == text).click()
+
+    for n, button in enumerate(["取消", "继续彩月处理", "切换到仅后期"]):
+        path = tmp_path / f"gray{n}.tif"
+        tifffile.imwrite(path, load(DEMO).raw[..., 1])
+        QTimer.singleShot(20, lambda: respond(button))
+        w.open_files([path])
+        wait()
+        assert decisions[-1] == ("检测到黑白素材", button)
+        if button == "取消":
+            assert w.scene == scene
+        else:
+            assert w.frame.report["monochrome"]
+            assert w.scene.post == (button == "切换到仅后期")
+            assert (w.frame.report["method"] == "post") == w.scene.post
+    assert len(decisions) == 3

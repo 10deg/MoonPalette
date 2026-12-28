@@ -2,11 +2,13 @@
 
 from dataclasses import dataclass, field
 from functools import cached_property
+from typing import Optional
 
 import cv2
 import numpy as np
 
 from .files import linear
+from .seestar import Footer
 
 Y = np.float32([0.2126, 0.7152, 0.0722])
 
@@ -157,6 +159,33 @@ def disc(rgb, protect=True, *, partial=False):
     return body, valid, float(peak)
 
 
+def silhouette(body):
+    # Do not treat dark craters or gaps surrounded by lunar terrain as sky.
+    contours, _ = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    return cv2.drawContours(np.zeros_like(body), contours, -1, 1, cv2.FILLED)
+
+
+def render_mask(clean, body, peak):
+    """Follow dim terrain connected to the disc, independently of calibration.
+
+    The sample threshold cuts across real shadows. Growing from the existing
+    footprint keeps isolated lights out. Reject growth into a raised sky or
+    diffuse halo, then fill enclosed crater floors before feathering.
+    """
+    if body.all():
+        return body
+    lum = luminance(clean)
+    area = cv2.countNonZero(body)
+    _, y, w, h = cv2.boundingRect(body)
+    seed = (int(body[y].argmax()), y)
+    for fraction in (0.003, 0.012, 0.022):
+        region = body | (lum > fraction * peak)
+        size, _, _, bounds = cv2.floodFill(region, None, seed, 2, flags=8)
+        if size <= 1.18 * area and max(bounds[2:]) <= 1.05 * max(w, h):
+            return silhouette((region == 2).astype("u1"))
+    return silhouette(body)
+
+
 def shifts(raw, encoding, mask):
     """Measure relative to green. Report the actual translation applied (x right, y down)."""
     h, w = raw.shape[:2]
@@ -230,14 +259,26 @@ class Frame:
     scale: float
     notes: list
     counts: list
+    coverage: np.ndarray
     stretch_peak: float = 0.0
+    footer: Optional[Footer] = None
     _matte_sizes: dict = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    eclipse: Optional[str] = field(default=None, init=False)
+    moon_pose: Optional[dict] = field(default=None, init=False, repr=False, compare=False)
+
+    @cached_property
+    def moon(self):
+        from .selection import lunar_alpha
+
+        return lunar_alpha(self, self.moon_pose)
 
     @cached_property
     def negative_matte(self):
         """Coverage of the lunar surface, or None if no exterior sky is visible."""
         body, peak = self.body, self.peak
-        if self.samples is not None and body.all():
+        end = self.footer.start(len(body)) if self.footer else len(body)
+        if self.samples is not None and body[:end].all():
             return None
         lum = luminance(self.rgb)
         if self.plane.any():
@@ -246,6 +287,7 @@ class Frame:
             x = (np.arange(w, dtype="f") + 0.5) * (2 / w) - 1
             y = (np.arange(h, dtype="f") + 0.5) * (2 / h) - 1
             lum -= np.maximum(0, a + b * x + c * y[:, None])
+        lum, body = lum[:end], body[:end]
         if self.samples is None:
             # Post-only may be a tight crop. Estimating a new sky plane on
             # smooth, dark maria can incorrectly turn them into background.
@@ -264,14 +306,16 @@ class Frame:
         ) < max(6, min(sky.shape) * 0.04):
             return None
         # Recover small gaps open to sky which the calibration mask closed.
-        contours, _ = cv2.findContours(body & ~dark, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        surface = cv2.drawContours(np.zeros_like(body), contours, -1, 1, cv2.FILLED)
+        surface = silhouette(body & ~dark)
         # A symmetric blur would turn faint off-limb scatter into a white halo.
         # Keep exact zeros outside and taper only the first few pixels inside.
         distance = cv2.distanceTransform(surface, cv2.DIST_L2, 5)
         distance = cv2.GaussianBlur(distance, (5, 5), 0.7) * surface
         t = np.clip((distance - 0.8) / 1.8, 0, 1)
-        return t * t * (3 - 2 * t)
+        matte = t * t * (3 - 2 * t)
+        if self.footer:
+            matte = np.pad(matte, ((0, len(self.rgb) - end), (0, 0)))
+        return matte
 
     def preview_matte(self, shape):
         """Share the same reduced coverage across palette, mixer and channel cards."""
@@ -283,18 +327,43 @@ class Frame:
         return self._matte_sizes[shape]
 
 
-def analyse(raw, encoding, auto_align, remove_sky, protect=True, *, partial=False, rgb=None):
+def analyse(
+    raw,
+    encoding,
+    auto_align,
+    remove_sky,
+    protect=True,
+    *,
+    partial=False,
+    rgb=None,
+    footer=None,
+    focus=None,
+):
     if rgb is None:
         rgb = preview(raw, encoding)
     scale = max(rgb.shape) / max(raw.shape)
-    plane, ok = (np.zeros((3, 3), "f"), False) if partial else sky_field(rgb)
+    end = footer.start(len(rgb)) if footer else len(rgb)
+    plane, ok = (np.zeros((3, 3), "f"), False) if partial else sky_field(rgb[:end])
+    if footer:
+        # Sky fitting uses the photograph's coordinates, whereas subtraction
+        # and all geometric transforms use the original, uncropped canvas.
+        ratio = len(rgb) / end
+        plane[0] += (ratio - 1) * plane[2]
+        plane[2] *= ratio
     notes = []
     if partial or not remove_sky:
         plane.fill(0)
     elif not ok:
         notes.append("背景样本不足，未扣除天光")
     clean = subtract(rgb, plane)
-    body, valid, peak = disc(clean, protect, partial=partial)
+    # Keep the whole canvas (including unselected discs) for display and
+    # compositing. Measure calibration and exposure only on the chosen disc.
+    training = clean if focus is None else clean * focus[..., None]
+    body, valid, peak = disc(training[:end], protect, partial=partial)
+    if footer:
+        clean[end:] = 0
+        padding = ((0, len(rgb) - end), (0, 0))
+        body, valid = np.pad(body, padding), np.pad(valid, padding)
     if not partial and float(plane[0] @ Y) > 0.10 * peak:
         notes.append("估计的天光较亮，请检查暗月海是否变黑。")
     valid &= rgb.max(2) < 0.997
@@ -302,8 +371,21 @@ def analyse(raw, encoding, auto_align, remove_sky, protect=True, *, partial=Fals
         raise ValueError("月面过曝，缺少可用色彩样本")
     offsets, counts = np.zeros((2, 2), "f"), [0, 0]
     if auto_align:
-        offsets, counts = shifts(raw, encoding, valid)
+        offsets, counts = shifts(raw[: footer.top] if footer else raw, encoding, valid[:end])
         if not min(counts):
             notes.append("部分通道未可靠配准，已保留原位")
     smoothed = ratios(align(clean, offsets * scale), max(1.0, max(rgb.shape) / 520))
-    return Frame(rgb, plane, body, valid, peak, offsets, smoothed, scale, notes, counts)
+    return Frame(
+        rgb,
+        plane,
+        body,
+        valid,
+        peak,
+        offsets,
+        smoothed,
+        scale,
+        notes,
+        counts,
+        footer=footer,
+        coverage=render_mask(clean, body, peak),
+    )

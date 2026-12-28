@@ -14,21 +14,23 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from .. import orientation
+from .. import discs, orientation
 from ..assets import asset
 from ..core import Processor, Settings, develop
-from ..files import encode, load
+from ..files import load, output_extension
 from ..grading import IDENTITY, Grade
 from ..preview import (
     PreviewCache,
     appearance,
     display,
+    display_variant,
     edge_sample,
     film_preview,
     graded_preview,
     process_batch,
     reduced_layers,
 )
+from ..seestar import read_capture
 
 PALETTES = dict(
     neutral="原色",
@@ -144,18 +146,33 @@ class Photo:
     lat: float = 31.23
     lon: float = 121.47
     elevation: float = 0
+    capture_source: str = ""
+    moon_index: int = -1
+    mono_checked: tuple = ()
 
     @classmethod
     def open(cls, path):
         p = Path(path).absolute()
-        return cls(p, "2026-11-24T22:55:00+08:00" if p == DEMO else capture(p.name))
+        if p == DEMO:
+            return cls(p, "2026-11-24T22:55:00+08:00")
+        record = read_capture(p)
+        if record:
+            return cls(p, **record.fields(), capture_source=record.source)
+        return cls(p, capture(p.name))
 
     @property
     def name(self):
         return "2026-11-24 · 实拍示例.png" if self.path == DEMO else self.path.name
 
     def apply(self, cfg):
-        return replace(cfg, when=self.when, lat=self.lat, lon=self.lon, elevation=self.elevation)
+        return replace(
+            cfg,
+            when=self.when,
+            lat=self.lat,
+            lon=self.lon,
+            elevation=self.elevation,
+            moon_index=self.moon_index,
+        )
 
 
 @dataclass(frozen=True)
@@ -166,6 +183,55 @@ class Scene:
     algorithm: str = "surface"
     reference: Optional[Path] = None
     pin: Optional[int] = None
+    # The inspector edits the focused entry. The remaining snapshots are
+    # immutable so undo/redo can recover an entire multi-disc edit.
+    target: Optional[tuple] = None
+    saved: tuple = ()
+
+    def bank(self):
+        values = dict(self.saved)
+        values[self.target] = self.cfg, self.enabled
+        return values
+
+    def focus(self, i):
+        photo = self.photos[i]
+        target = (photo.path, photo.moon_index) if photo.moon_index > 0 else None
+        paths = {photo.path for photo in self.photos}
+        if self.target == target and all(key is None or key[0] in paths for key, _ in self.saved):
+            return self
+        values = self.bank()
+        previous, enabled = values.get(target, values[None])
+        saved = tuple(
+            (key, val)
+            for key, val in values.items()
+            if key != target and (key is None or key[0] in paths)
+        )
+        return replace(
+            self,
+            target=target,
+            saved=saved,
+            enabled=enabled,
+            cfg=replace(self.cfg, **discs.controls(previous)),
+        )
+
+    def options(self, base, i):
+        values = self.bank()
+        photo = self.photos[i]
+        target = (photo.path, photo.moon_index) if photo.moon_index > 0 else None
+        current, enabled = values.get(target, values[None])
+        cfg = appearance(base, self.cfg)
+        cfg = replace(cfg, **discs.controls(current))
+        if not enabled:
+            cfg = replace(cfg, grade=Grade())
+        if target is None:
+            return cfg
+        edits = []
+        for key, (option, on) in values.items():
+            if key and key[0] == photo.path and key != target:
+                edits.append(
+                    replace(option, moon_index=key[1], grade=option.grade if on else Grade())
+                )
+        return replace(cfg, moon_edits=tuple(edits))
 
     @property
     def effective(self):
@@ -250,18 +316,43 @@ class Frame:
     joint: dict
     strip: list
     counts: np.ndarray
+    labels: Optional[np.ndarray] = None
+
+
+class ImportChoice(ValueError):
+    """Pause before calibration to let the user choose a processing scope."""
+
+    def __init__(self, index, path, stamp, image, count=0):
+        super().__init__("请选择月盘处理方式" if count else "检测到黑白素材")
+        self.index = index
+        self.key = path, stamp
+        self.preview = display(image.eclipse_preview)
+        self.count = count
+
+
+class BloodMoon(ValueError):
+    """Pass a preflight preview from the worker to the desktop UI."""
+
+    def __init__(self, path, stamp, image):
+        super().__init__(f"{path.name} 疑似血月，请先确认是否继续")
+        self.key = (path, stamp)
+        self.preview = display(image.eclipse_preview)
 
 
 class Engine:
     """Accessed on one worker thread. Cache calibration separately from display edits."""
 
-    def __init__(self):
+    def __init__(self, interactive=False):
+        self.interactive = interactive
+        self.pending = {}
         self.decoded = {}
+        self.approved = set()
         self.fits = {}
         self.cache = PreviewCache()
 
     def fit(self, scene):
         cfg = scene.effective
+        opts = [scene.options(photo.apply(cfg), i) for i, photo in enumerate(scene.photos)]
         paths = [p.path for p in scene.photos]
         reference = scene.reference if len(paths) == 1 and not scene.post else None
         originals = set(paths)
@@ -270,7 +361,7 @@ class Engine:
         stamps = {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in originals}
         key = (
             scene.photos,
-            cfg.analysis_key,
+            tuple(c.analysis_key for c in opts),
             reference,
             stamps,
             (scene.algorithm, scene.pin) if not scene.post else None,
@@ -280,11 +371,25 @@ class Engine:
             return hit[1]
         images = {}
         for path, stamp in stamps.items():
-            previous = self.decoded.get(path)
+            previous = self.pending.get(path) or self.decoded.get(path)
             images[path] = previous if previous and previous[0] == stamp else (stamp, load(path))
+        for path in paths + ([reference] if reference else []):
+            stamp, image = images[path]
+            if (path, stamp) not in self.approved and image.eclipse == "blood":
+                self.pending = images
+                raise BloodMoon(path, stamp, image)
+        if self.interactive:
+            for i, photo in enumerate(scene.photos):
+                stamp, image = images[photo.path]
+                if not scene.post and photo.mono_checked != stamp and image.monochrome:
+                    self.pending = images
+                    raise ImportChoice(i, photo.path, stamp, image)
+                if photo.moon_index < 0 and image.multiple:
+                    self.pending = images
+                    raise ImportChoice(i, photo.path, stamp, image, image.multiple.count)
+        self.pending = {}
         ref = images[reference][1] if reference else None
         jobs = [Processor(images[path][1], ref) for path in paths]
-        opts = [photo.apply(cfg) for photo in scene.photos]
         result = process_batch(
             jobs,
             opts,
@@ -299,14 +404,14 @@ class Engine:
 
     def current(self, scene, i):
         result = self.fit(scene)
-        return result.calibrated[i], appearance(result.settings[i], scene.effective)
+        return result.calibrated[i], scene.options(result.settings[i], i)
 
     def render(self, scene, i, fast=False, film=True):
         result = self.fit(scene)
         proc, cfg = self.current(scene, i)
         if fast:
             layers = reduced_layers(self.cache.layers(proc, cfg), 660)
-            thumb = develop(layers, proc.source, cfg)
+            thumb = discs.preview(proc, cfg, develop(layers, proc.source, cfg))
             shape = thumb.shape[1::-1]
             raw = cv2.resize(proc.source.rgb, shape, interpolation=cv2.INTER_AREA)
             trans = proc.transform(cfg)
@@ -315,10 +420,8 @@ class Engine:
             before, after, _ = graded_preview(proc, cfg, self.cache)
         small = []
         if film and len(result.settings) > 1:
-            for job, base in zip(result.calibrated, result.settings):
-                small.append(
-                    display(film_preview(job, appearance(base, scene.effective), self.cache)[1])
-                )
+            for j, (job, base) in enumerate(zip(result.calibrated, result.settings)):
+                small.append(display(film_preview(job, scene.options(base, j), self.cache)[1]))
         pixels = display(after)
         # One bin per displayed level, counting all preview pixels except black sky.
         mask = cv2.bitwise_not(cv2.inRange(pixels, (0, 0, 0), (6, 6, 6)))
@@ -333,6 +436,7 @@ class Engine:
             result.diagnostics,
             small,
             counts,
+            proc.disc_labels(cfg, shape[::-1] if fast else None),
         )
 
     def effect_preview(self, scene, i, option):
@@ -341,7 +445,7 @@ class Engine:
         cfg = appearance(base, option)
         layers = self.cache.layers(proc, cfg)
         image = develop(layers, proc.source, cfg)
-        return display(orientation.apply(image, proc.transform(cfg)))
+        return display_variant(proc, cfg, image, proc.transform(cfg))
 
     def variants(self, scene, i, options):
         """The selection grid alone uses the 320 px planes."""
@@ -349,8 +453,8 @@ class Engine:
         layers = self.cache.layers(proc, cfg, small=True)
         transform = proc.transform(cfg)
         return [
-            display(
-                orientation.apply(develop(layers, proc.source, appearance(cfg, opt)), transform)
+            display_variant(
+                proc, cfg, develop(layers, proc.source, appearance(cfg, opt)), transform
             )
             for opt in options
         ]
@@ -383,7 +487,7 @@ class Engine:
     def export(self, scene, i, dest, kind):
         scene.check_destination(dest)
         result = self.fit(scene)
-        settings = [appearance(s, scene.effective) for s in result.settings]
+        settings = [scene.options(s, j) for j, s in enumerate(result.settings)]
 
         def batch_report():
             doc = replace(result, settings=settings).report()
@@ -401,17 +505,24 @@ class Engine:
                 path.write_bytes(result.site_csv())
             elif kind == "calibration":
                 path.write_bytes(json_bytes(asdict(result.calibrated[i].calibration(settings[i]))))
+            elif kind.startswith("separate-"):
+                with zipfile.ZipFile(
+                    path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=2
+                ) as z:
+                    discs.write_separate(
+                        z, result.calibrated[i], settings[i], kind[9:], scene.photos[i].path.stem
+                    )
             elif kind.startswith("zip-"):
                 fmt = kind[4:]
-                ext = ".png" if fmt == "png" else ".tif"
                 with zipfile.ZipFile(
                     path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=2
                 ) as z:
                     for j, (proc, opt, photo) in enumerate(
                         zip(result.calibrated, settings, scene.photos)
                     ):
+                        ext = "." + output_extension(fmt, proc.input.cutout_format)
                         name = f"{j + 1:02d}_{photo.path.stem}_palette"
-                        z.writestr(name + ext, encode(proc.render(opt), fmt))
+                        z.writestr(name + ext, proc.export(opt, fmt))
                         z.writestr(
                             name + ".json", json_bytes(dict(proc.report(opt), source=photo.name))
                         )
@@ -419,7 +530,15 @@ class Engine:
                         z.writestr("consensus.csv", result.site_csv())
                         z.writestr("joint.json", json_bytes(batch_report()))
             else:
-                path.write_bytes(encode(result.calibrated[i].render(settings[i]), kind))
+                current = kind.startswith("current-")
+                path.write_bytes(
+                    discs.export(
+                        result.calibrated[i],
+                        settings[i],
+                        kind.removeprefix("current-"),
+                        "current" if current else "merged",
+                    )
+                )
 
         atomic_file(dest, output)
         return dest

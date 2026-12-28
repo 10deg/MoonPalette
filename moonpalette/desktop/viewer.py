@@ -2,13 +2,15 @@
 
 import math
 
+import cv2
+import numpy as np
 from PySide6 import QtCore as C
 from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
 
 from .document import DIRECTIONS
 from .histogram import Histogram
-from .ui import ACCENT, Qt, Segment, Spin, Track, add, box, button, icon, label, qimage
+from .ui import ACCENT, Qt, Segment, Spin, Track, add, box, button, combo, icon, label, qimage
 
 
 class Viewer(W.QWidget):
@@ -26,6 +28,14 @@ class Viewer(W.QWidget):
         self.frac = 0.5
         self.offset = C.QPointF()
         self.drag = None
+        self.disc_ids = None
+        self.disc_bar = box(kind="float", margin=4, gap=6, parent=self)
+        self.disc_choice = combo({}, host.select_moon)
+        self.disc_choice.setAccessibleName("选择处理的月盘")
+        self.disc_choice.setMinimumWidth(148)
+        self.overlay_toggle = button("显示蒙版", check=True, fn=self.update, kind="small")
+        self.overlay_toggle.setChecked(True)
+        add(self.disc_bar, self.disc_choice, self.overlay_toggle)
         self.welcome = box(True, parent=self, gap=9)
         self.welcome.setFixedWidth(310)
         add(
@@ -39,7 +49,7 @@ class Viewer(W.QWidget):
             ),
             3,
         )
-        formats = label("RGB TIFF  ·  PNG  ·  JPEG", "caption")
+        formats = label("RGB / 灰度  ·  TIFF  ·  PNG  ·  JPEG", "caption")
         formats.setAlignment(Qt.AlignCenter)
         add(
             self.welcome,
@@ -208,15 +218,57 @@ class Viewer(W.QWidget):
 
     def set_frame(self, f, fit=False):
         self.before, self.after = qimage(f.before), qimage(f.after)
+        self.set_discs(f)
         self.hist.counts = f.counts
         self.sync()
         if fit:
             self.fit()
         self.update()
 
+    def set_discs(self, frame):
+        ids = frame.labels
+        self.disc_ids = ids
+        self.markers = {}
+        self.disc_overlay = None
+        if ids is None:
+            return
+        count = frame.report["detected_moons"]
+        selected = frame.report["settings"]["moon_index"]
+        self.adjusted = {edit["moon_index"] for edit in frame.report["settings"]["moon_edits"]}
+        self.disc_choice.clear()
+        self.disc_choice.addItem(f"统一处理 · 全部 {count} 个", 0)
+        for number in range(1, count + 1):
+            mark = " ✓" if number in self.adjusted else ""
+            self.disc_choice.addItem(f"逐个处理 · 月盘 {number}{mark}", number)
+        self.disc_choice.choose(selected)
+        self.overlay_toggle.setVisible(bool(selected))
+        if not selected:
+            return
+        if self.host.fit_next:
+            self.overlay_toggle.setChecked(True)
+        h, w = ids.shape
+        overlay = G.QImage(ids.data, w, h, ids.strides[0], G.QImage.Format_Indexed8)
+        colors = [0]
+        for n in range(1, count + 1):
+            region = (ids == n).astype(np.uint8)
+            moment = cv2.moments(region)
+            if moment["m00"]:
+                self.markers[n] = C.QPointF(moment["m10"], moment["m01"]) / moment["m00"]
+            # Leave previously developed discs untinted for comparison.
+            colors.append(
+                0
+                if n in self.adjusted
+                else G.QColor("#493be4d8" if selected == n else "#365f8cff").rgba()
+            )
+        overlay.setColorTable(colors)
+        self.disc_overlay = overlay.copy()
+
     def arrange(self):
         w, h = self.width(), self.height()
         empty = self.before is None
+        self.disc_bar.setVisible(not empty and self.disc_ids is not None)
+        self.disc_bar.adjustSize()
+        self.disc_bar.move((w - self.disc_bar.width()) // 2, 10)
         self.welcome.setVisible(empty)
         self.welcome.adjustSize()
         self.welcome.move(
@@ -240,7 +292,7 @@ class Viewer(W.QWidget):
         self.hist.place()
         self.message.setMaximumWidth(max(100, w - 24))
         self.message.adjustSize()
-        self.message.move((w - self.message.width()) // 2, 13)
+        self.message.move((w - self.message.width()) // 2, 13 if self.disc_bar.isHidden() else 54)
         self.update()
 
     def resizeEvent(self, e):
@@ -351,7 +403,35 @@ class Viewer(W.QWidget):
         self.update()
 
     def mouseReleaseEvent(self, e):
+        drag = self.drag
         self.drag = None
+        if not drag or drag[2] or e.button() != Qt.LeftButton or not self.show_discs():
+            return
+        pos = e.position()
+        if (pos - drag[0]).manhattanLength() > 4:
+            return
+        for pane in self.panes():
+            if not pane.contains(pos):
+                continue
+            scale = self.zoom * self.base_scale()
+            point = (pos - pane.center()) / scale + self.offset
+            point += C.QPointF(self.before.width() / 2, self.before.height() / 2)
+            for n, center in self.markers.items():
+                if C.QLineF(point, center).length() * scale <= 15:
+                    return self.host.select_moon(n)
+            x, y = math.floor(point.x()), math.floor(point.y())
+            if 0 <= x < self.before.width() and 0 <= y < self.before.height():
+                n = int(self.disc_ids[y, x])
+                if n:
+                    self.host.select_moon(n)
+
+    def show_discs(self):
+        return (
+            self.disc_ids is not None
+            and self.disc_overlay is not None
+            and self.overlay_toggle.isChecked()
+            and not self.peek
+        )
 
     def paintEvent(self, e):
         p = G.QPainter(self)
@@ -369,6 +449,21 @@ class Viewer(W.QWidget):
             r = C.QRectF(C.QPointF(), size)
             r.moveCenter(pane.center() - self.offset * scale)
             p.drawImage(r, pic)
+            if self.show_discs():
+                p.drawImage(r, self.disc_overlay)
+                p.setRenderHint(G.QPainter.Antialiasing)
+                font = p.font()
+                font.setBold(True)
+                font.setPixelSize(14)
+                p.setFont(font)
+                for n, center in self.markers.items():
+                    pos = r.topLeft() + center * scale
+                    selected = n == self.disc_choice.currentData()
+                    p.setBrush(G.QColor("#55e5d1" if selected else "#1d2c42"))
+                    p.setPen(G.QPen(G.QColor("#55e5d1" if n in self.adjusted else "#ecfaff"), 1.5))
+                    p.drawEllipse(pos, 14, 14)
+                    p.setPen(G.QColor("#0d272a" if selected else "#ffffff"))
+                    p.drawText(C.QRectF(pos.x() - 15, pos.y() - 15, 30, 30), Qt.AlignCenter, str(n))
             p.restore()
 
         panes = self.panes()

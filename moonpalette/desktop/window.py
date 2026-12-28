@@ -11,6 +11,7 @@ from PySide6 import QtGui as G
 from PySide6 import QtWidgets as W
 
 from .. import APP_NAME, PROJECT_URL, WINDOW_TITLE
+from ..files import output_extension
 from ..partial import Calibration
 from . import dialogs
 from .document import (
@@ -19,7 +20,9 @@ from .document import (
     DEMO,
     MODELS,
     POST,
+    BloodMoon,
     Engine,
+    ImportChoice,
     Photo,
     Scene,
     recipe,
@@ -137,7 +140,7 @@ class Window(W.QMainWindow):
         self.callbacks = {}
         self.worker = ThreadPoolExecutor(1, thread_name_prefix="moon-image")
         self.delivered.connect(self.done, Qt.QueuedConnection)
-        self.engine = Engine()
+        self.engine = Engine(interactive=True)
         self.last_edit = 0
         self.last_key = None
         self.fit_next = True
@@ -491,10 +494,46 @@ class Window(W.QMainWindow):
             self.viewer.say(reason, True, 10000)
             self.update_status()
 
-        self.submit("render", lambda: engine.render(s, i, fast, not fast), ready, fail)
+        def render():
+            try:
+                return engine.render(s, i, fast, not fast)
+            except (BloodMoon, ImportChoice) as warning:
+                return warning
+
+        def checked(result):
+            if not isinstance(result, (BloodMoon, ImportChoice)):
+                return ready(result)
+            if s != self.scene or self.index != i:
+                self.update_status()
+                return
+            if isinstance(result, ImportChoice):
+                choice = dialogs.import_choice(self, result)
+                if choice is None:
+                    engine.pending = {}
+                    return fail("已取消导入")
+                photos = list(s.photos)
+                values = (
+                    dict(moon_index=choice) if result.count else dict(mono_checked=result.key[1])
+                )
+                photos[result.index] = replace(photos[result.index], **values)
+                self.scene = replace(s, photos=tuple(photos))
+                if not result.count and choice:
+                    self.switch(True)
+                else:
+                    self.refresh(True)
+            elif dialogs.confirm_blood_moon(self, result):
+                engine.approved.add(result.key)
+                self.request_frame()
+            else:
+                engine.pending = {}
+                fail("已取消导入，未处理疑似血月照片")
+
+        self.submit("render", render, checked, fail)
         self.update_status()
 
     def refresh(self, now=False):
+        if self.scene.photos:
+            self.scene = self.scene.focus(self.index)
         self.sync()
         if self.scene.photos:
             if now:
@@ -539,6 +578,13 @@ class Window(W.QMainWindow):
         self.future = []
         self.scene = target
         self.refresh()
+
+    def select_moon(self, number):
+        if not self.current_frame() or self.frame.labels is None:
+            return
+        photos = list(self.scene.photos)
+        photos[self.index] = replace(photos[self.index], moon_index=number)
+        self.modify(photos=tuple(photos))
 
     def change(self, **changes):
         self.modify(key=tuple(changes), cfg=replace(self.scene.cfg, **changes))
@@ -586,15 +632,18 @@ class Window(W.QMainWindow):
             return
         self.views[s.post] = s
         other = self.views.get(post, Scene(s.photos, POST if post else DEFAULT))
+        other = replace(other, photos=s.photos)
+        if s.photos:
+            other = other.focus(self.index)
         cfg = replace(
             other.cfg,
-            grade=s.cfg.grade,
+            grade=other.cfg.grade if s.target else s.cfg.grade,
             rotation=s.cfg.rotation,
             flip_x=s.cfg.flip_x,
             flip_y=s.cfg.flip_y,
             orientation="original" if s.cfg.rotation else other.cfg.orientation,
         )
-        self.scene = replace(other, photos=s.photos, cfg=cfg, enabled=s.enabled)
+        self.scene = replace(other, cfg=cfg, enabled=other.enabled if s.target else s.enabled)
         self.past = []
         self.future = []
         self.refresh(True)
@@ -665,7 +714,7 @@ class Window(W.QMainWindow):
             self.inspector.effect.setIcon(icon("logo"))
             self.viewer.update()
             self.remember_scene()
-            self.engine = Engine()
+            self.engine = Engine(interactive=True)
             self.sync()
             return
         pin = self.scene.pin
@@ -683,6 +732,7 @@ class Window(W.QMainWindow):
         self.refresh(True)
 
     def jump(self, i):
+        self.last_key = None
         self.index = i
         self.fit_next = True
         self.refresh(True)
@@ -941,13 +991,28 @@ class Window(W.QMainWindow):
             dialogs.export_dialog(self)
 
     def export(self, kind):
+        fmt = kind.removeprefix("current-")
         ext = {"report": "json", "calibration": "json", "csv": "csv", "png": "png"}.get(
-            kind, "zip" if kind.startswith("zip-") else "tif"
+            fmt, "zip" if kind.startswith(("zip-", "separate-")) else "tif"
         )
+        if fmt in ("mask", "cutout", "original"):
+            ext = output_extension(fmt, self.frame.report["cutout_format"])
         name = self.scene.photos[self.index].path.stem
-        title = {"report": "处理报告", "calibration": "整月参数", "csv": "联合校色数据"}.get(
-            kind, "彩月"
-        )
+        number = self.scene.photos[self.index].moon_index
+        if number > 0 and not kind.startswith("zip-"):
+            name += (
+                f"_月盘{number}"
+                if kind.startswith("current-")
+                else ("_逐盘" if kind.startswith("separate-") else "_合并")
+            )
+        title = {
+            "report": "处理报告",
+            "calibration": "整月参数",
+            "csv": "联合校色数据",
+            "mask": "月面蒙版",
+            "cutout": "彩月透明底",
+            "original": "原片月亮透明底",
+        }.get(fmt, "彩月")
         path, _ = W.QFileDialog.getSaveFileName(
             self, "导出" + title, name + "_" + title + "." + ext, f"{ext.upper()} (*.{ext})"
         )

@@ -6,6 +6,7 @@
 <link rel="icon" href="/moonpalette.svg"><link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="/controls.css">
 <script src="capture.js" defer></script>
+<script src="disc-picker.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -19,10 +20,18 @@
   <span class="local" title="图像仅在本机处理"><b></b>本地处理</span>
   <button id="export" class="primary" disabled><i data-icon="download"></i>导出图像<i data-icon="down"></i></button>
   <div id="menu" hidden>
-    <strong>原始尺寸 · 16 位 RGB</strong>
+    <strong>原始尺寸</strong>
+    <select id="discExport" aria-label="月盘导出方式" hidden>
+      <option value="merged">合并到原图</option>
+      <option value="separate">逐盘导出透明图 / 蒙版 · ZIP</option>
+      <option value="current">仅当前月盘</option>
+    </select>
     <button data-fmt="tiff">TIFF 成片 <small>sRGB</small></button>
     <button data-fmt="linear">TIFF 后期 <small>线性 RGB</small></button>
     <button data-fmt="png">PNG 分享 <small>sRGB</small></button>
+    <button data-fmt="mask">月面蒙版 <small>16 位 PNG</small></button>
+    <button data-fmt="cutout">处理后月亮 <small>透明底</small></button>
+    <button data-fmt="original">原片月亮 <small>透明底</small></button>
     <button data-fmt="json">处理报告 <small>JSON</small></button>
   </div>
 </header>
@@ -65,6 +74,8 @@
     <div class="section quick">
       <h3>基础彩月 <span>16 位输出</span></h3>
       <label>配色方案<select id="palette"><option value="neutral">原色</option><option value="pearl">低饱和</option><option value="copper">暖色增强</option><option value="ocean">冷色增强</option><option value="mineral">冷暖对比</option><option value="jade">青橙</option><option value="iris">紫金</option><option value="amber">琥珀</option></select></label>
+      <label>仅处理月亮<input type="checkbox" role="switch" id="moon_only"></label>
+      <small id="sourceStatus" hidden></small>
       <label>月缘色边修复<input type="checkbox" role="switch" id="defringe" checked></label>
       <label class="limb-method" hidden>修复方式
         <select id="limb_mode" aria-describedby="limbHelp">
@@ -110,7 +121,8 @@
       <label title="按分区验证结果选择曲面、局部亮度项和强度">空间色偏校正<input type="checkbox" role="switch" id="spatial" checked></label>
       <label for="strength">校色强度<output id="strengthOut"></output></label>
       <input type="range" id="strength" min="0" max="1" step=".01" value="1">
-      <label for="sigma">色彩平滑<output id="sigmaOut"></output></label>
+      <label>自适应色度平滑<input type="checkbox" role="switch" id="auto_sigma" checked></label>
+      <label for="sigma">色度平滑<output id="sigmaOut"></output></label>
       <input type="range" id="sigma" min="0" max="12" step=".1" value="2.5">
       <label for="saturation">饱和度增益<output id="saturationOut"></output></label>
       <input type="range" id="saturation" min="0" max="12" step=".1" value="6">

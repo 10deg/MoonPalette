@@ -892,6 +892,14 @@ function createGrading(edit, notify, save, appearanceHistory) {
     presets,
     parse,
     neutral,
+    snapshot: () => structuredClone({ data, undo, redo, enabled: enabled.checked }),
+    resume(snapshot) {
+      const saved = structuredClone(snapshot);
+      undo = saved.undo;
+      redo = saved.redo;
+      enabled.checked = saved.enabled;
+      restore(saved.data);
+    },
     mixerKey: (matrix) => Object.keys(presets).find((k) => same(presets[k], matrix)) || 'custom',
     applyColor({ palette, invert, order, grade }) {
       applyAdjustments(parse(grade), { palette, invert, order });

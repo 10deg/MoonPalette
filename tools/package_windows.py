@@ -1,4 +1,4 @@
-"""Build a portable Windows x64 ZIP and a self-contained, cached single EXE.
+"""Build the MoonPalette portable Windows x64 ZIP.
 
 Run with Python 3.9+, Go and Node. --sources uses a directory of pinned archives
 instead of downloading them. No development environment or user photos are copied.
@@ -67,20 +67,15 @@ def sources(folder, download):
         yield file
 
 
-def build_launcher(output, bundle_id=None):
-    entry = "launch.go" if bundle_id else "portable.go"
-    flags = "-s -w -H windowsgui"
-    if bundle_id:
-        flags += f" -X main.bundleID={bundle_id}"
+def build_launcher(output):
     subprocess.run(
         [
             "go",
             "build",
             "-trimpath",
-            "-ldflags=" + flags,
+            "-ldflags=-s -w -H windowsgui",
             "-o",
             output,
-            WINDOWS / entry,
             WINDOWS / "main_windows.go",
         ],
         env={**os.environ, "GOOS": "windows", "GOARCH": "amd64", "CGO_ENABLED": "0"},
@@ -117,7 +112,7 @@ def runtime_files(inputs):
 
 
 def verified_runtime(path):
-    """Reuse only third-party files. Always rebuild both launchers, code and data."""
+    """Reuse only third-party files. Always rebuild the launcher, code and data."""
     prefix = "彩月调色盘/app/"  # The pinned 0.43.0 archive used the previous name.
     with path.open("rb") as handle:
         digest = hashlib.sha256()
@@ -200,26 +195,13 @@ def check_output(output):
     return digest
 
 
-def compress_portable(archive_file, seven_zip):
-    """Recompress the verified portable tree without changing the app or the launcher."""
-    extracted = archive_file.parent / "expanded"
-    with ZipFile(archive_file) as archive:
-        archive.extractall(extracted)
-    output = archive_file.with_suffix(".7z")
-    subprocess.run(
-        [seven_zip, "a", "-t7z", "-mx=9", "-mmt=4", "-ms=on", output, TITLE],
-        cwd=extracted,
-        check=True,
-    )
-    subprocess.run([seven_zip, "t", output], check=True)
-    print(f"{output.name}: {output.stat().st_size:,} B")
-    print("SHA-256", hashlib.sha256(output.read_bytes()).hexdigest())
-    return output
-
-
-def build(folder, components, targets, seven_zip=None):
-    """Write the common payload once. The ZIP launcher never opens an archive."""
-    archive_file = folder / "portable.zip"
+def build(folder, components, output):
+    """Verify the portable ZIP before replacing the output on the same volume."""
+    if output.suffix.lower() != ".zip":
+        raise ValueError("仅支持 Windows x64 ZIP")
+    archive_file = folder / output.name
+    entry = folder / (TITLE + ".exe")
+    build_launcher(entry)
     sizes = defaultdict(lambda: [0, 0])
     names = set()
 
@@ -237,6 +219,7 @@ def build(folder, components, targets, seven_zip=None):
         sizes[group][1] += len(data)
 
     with ZipFile(archive_file, "w") as archive:
+        save(entry.name, entry.read_bytes(), "启动器")
         for name, data, group in components:
             if needed(name):
                 save("app/" + name, data, group)
@@ -247,31 +230,9 @@ def build(folder, components, targets, seven_zip=None):
     for label, (zipped, original) in sizes.items():
         print(f"{label}  {zipped:,} / {original:,} B")
 
-    outputs = {}
-    if "exe" in targets:
-        # The ZIP's offsets remain relative to its start. Go's archive/zip
-        # and Python's zipfile both support an executable prefix.
-        bundle_id = hashlib.sha256(archive_file.read_bytes()).hexdigest()[:24]
-        print("Bundle", bundle_id)
-        binary = folder / "desktop.exe"
-        build_launcher(binary, bundle_id)
-        with binary.open("ab") as out, archive_file.open("rb") as payload:
-            shutil.copyfileobj(payload, out)
-        check_output(binary)
-        outputs["exe"] = binary
-    if "zip" in targets:
-        entry = folder / "starter.exe"
-        build_launcher(entry)
-        with ZipFile(archive_file, "a") as archive:
-            add(archive, TITLE + ".exe", entry.read_bytes())
-        check_output(archive_file)
-        outputs["zip"] = archive_file
-        if seven_zip:
-            outputs["7z"] = compress_portable(archive_file, seven_zip)
-
-    for kind, file in outputs.items():
-        file.replace(targets[kind])
-        print(targets[kind])
+    check_output(archive_file)
+    archive_file.replace(output)
+    print(output)
 
 
 def main():
@@ -279,28 +240,16 @@ def main():
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--sources", type=Path, help="Read verified archives from this directory")
     inputs.add_argument("--runtime-zip", type=Path, help="Reuse the pinned 0.43.0 x64 ZIP runtime")
-    parser.add_argument("--out", type=Path, help="Build just one .zip or .exe at this path")
-    parser.add_argument("--seven-zip", metavar="PATH", help="Also make a .7z using 7zz or 7z.exe")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=ROOT / "dist" / f"{TITLE}-{VERSION}-Windows-x64.zip",
+        help="Output path for the portable .zip",
+    )
     args = parser.parse_args()
-    folder = ROOT / "dist"
-    targets = {
-        "zip": folder / f"{TITLE}-{VERSION}-Windows-x64.zip",
-        "exe": folder / f"{TITLE}.exe",
-    }
-    if args.out:
-        kind = args.out.suffix.lower().lstrip(".")
-        if kind not in targets:
-            parser.error("--out 需要指定 .exe 或 .zip 文件")
-        folder = args.out.parent
-        targets = {kind: args.out}
-    if args.seven_zip:
-        if "zip" not in targets:
-            parser.error("--seven-zip 需要同时生成目录版 ZIP")
-        executable = shutil.which(args.seven_zip)
-        if not executable:
-            parser.error("未找到指定的 7-Zip 命令行程序")
-        args.seven_zip = Path(executable).resolve()
-        targets["7z"] = targets["zip"].with_suffix(".7z")
+    if args.out.suffix.lower() != ".zip":
+        parser.error("--out 仅支持 .zip 文件")
+    folder = args.out.parent
     folder.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder.resolve()) as tmp:
         tmp = Path(tmp)
@@ -308,7 +257,7 @@ def main():
             components = verified_runtime(args.runtime_zip)
         else:
             components = runtime_files(sources(args.sources or tmp, args.sources is None))
-        build(tmp, components, targets, args.seven_zip)
+        build(tmp, components, args.out)
 
 
 if __name__ == "__main__":

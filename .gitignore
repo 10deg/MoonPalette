@@ -7,9 +7,11 @@ dist/
 build/
 .ruff_cache/
 # User observations and offline review reports
-/*.tif
-/*.tiff
-/*-Moon.jpg
+/*.[jJ][pP][gG]
+/*.[jJ][pP][eE][gG]
+/*.[pP][nN][gG]
+/*.[tT][iI][fF]
+/*.[tT][iI][fF][fF]
 /results/
 /docs/cleanup*.csv
 /docs/cleanup.md

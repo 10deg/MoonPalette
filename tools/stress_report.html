@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MoonPalette · 月面识别与成片对比</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:26px;max-width:1480px;background:#0b1017;color:#e5edf7;font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+header,nav,.row{display:flex;align-items:center;flex-wrap:wrap;gap:10px}header{justify-content:space-between;padding-bottom:16px;border-bottom:1px solid #263341}h1{font-size:22px;margin:0}small,p,summary{color:#a0b0c0}small{font-size:12px}a{color:#83d5f7;text-decoration:none}a:hover{text-decoration:underline}
+select,button{cursor:pointer;color:inherit;background:#151e2b;border:1px solid #314256;padding:8px 12px;border-radius:7px;font:inherit}button:hover,select:hover{border-color:#83d5f7}button[aria-pressed=true]{color:#a5e9ff;background:#173348;border-color:#397697}
+nav{margin:19px 0 12px}.space{flex:1}#case{min-width:172px}.deck{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:16px 0}
+figure{background:#030507;border:1px solid #253040;border-radius:10px;overflow:hidden;margin:0;min-width:0}figcaption{background:#131c26;padding:9px 13px;color:#bbcede}figure:last-child figcaption{color:#79e4bf}
+img{width:100%;object-fit:contain;max-height:min(48vh,500px);display:block;aspect-ratio:1.06}figure p{padding:24px}#facts{display:flex;gap:13px;flex-wrap:wrap;color:#a4b4c4}#facts strong{color:#86edc9}
+#numbers{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+article{border-left:2px solid #324d61;padding-left:12px}article b{display:block;font-size:17px}#note{padding:10px 14px;background:#141f2c;border-radius:6px;color:#bdcfdf}
+details{margin-top:14px}summary{cursor:pointer}h2{font-size:17px;margin:23px 0 8px}.scroll{overflow:auto}
+table{width:100%;font-size:13px;border-collapse:collapse;text-align:right;white-space:nowrap}td,th{padding:8px;border-bottom:1px solid #202c3b}th{color:#8195ac}td:first-child,th:first-child{text-align:left}
+tr.active{background:#152a3c}tbody tr:hover{background:#1a2531}tbody tr{cursor:pointer}
+@media(max-width:770px){body{padding:14px}h1{font-size:19px}.deck{grid-template-columns:1fr 1fr;gap:6px}figure:first-child{grid-column:1/-1}figure:first-child img{height:25vh}figcaption{padding:5px 8px;font-size:12px}.space{display:none}select,button{padding:6px}}
+</style>
+<header><div><small>MOONPALETTE　/　观测测试</small><h1>月面识别与成片对比</h1></div><div id="counts"></div><div class="row"><a href="scores.csv">默认 CSV</a><a href="protected/scores.csv">仅月面 CSV</a></div></header>
+<nav>
+<select id="case" aria-label="场景"></select><select id="source" aria-label="原片"></select>
+<select id="level" aria-label="测试条件"></select><span class="space"></span>
+<button data-mode="out">全图</button><button data-mode="mask">选区对照</button><button data-mode="crop">局部细节</button>
+</nav>
+<div id="facts"></div><div class="deck" id="deck"></div>
+<div id="numbers"></div><p id="note"></p>
+<details><summary>读图与评分说明</summary>
+<p>第一列是输入，后两列为同一批照片在默认设置和开启「仅处理月亮」后的结果。点击图片查看较大预览。局部细节取自原尺寸 384 × 384 像素区域，预览为 JPEG，格纹等细节应另看 TIFF。蒙版和色度指标在压缩前计算。</p>
+<p>选区对照中，绿色为正确覆盖，金色为漏选，红色为多选。紫色在默认图上表示校色候选点落在已知遮挡或改造区，在仅月面图上表示最终选区包含这些区域。默认覆盖按原渲染范围计算，仅月面按羽化权重 ≥ 50% 计算。透明区改动数在原分辨率 16 位线性渲染中逐像素核对。</p>
+<p>可见月面以对应原片的轮廓为参照，按已知畸变或多个月盘的位置映射，扣除不透明度 ≥ 65% 的遮挡。地貌改造仍算月面。覆盖率衡量漏选，交并比也计入多选，均受原片轮廓与缩放误差影响。无月场景无月面分母。</p>
+<p>位移是对同一组月面网格点逆变换后的相对位置差。色度偏移是输出相对同档原片成片在 Lab 的 a*、b* 平面中的距离，按抽样像素的第 95 百分位报告。已知局部遮挡和地貌改造区会被排除，全局缺陷包含其自身影响。两项都不是绝对精度，空缺不等于零。</p>
+</details>
+<h2>全部条件</h2><small>选择一行打开对比。数值箭头表示从默认处理切换到仅处理月亮。</small>
+<div class="scroll"><table><thead><tr><th>场景</th><th>原片</th><th>档位</th><th>月盘</th><th>地标定位</th><th>覆盖率 %</th><th>交并比 %</th><th>色度偏移 P95</th><th>位移 P95 · px</th></tr></thead><tbody></tbody></table></div>
+<script>
+const rows = /*DATA*/;
+const el=id=>document.getElementById(id);
+const node=(tag,txt)=>{const e=document.createElement(tag);e.textContent=txt;return e};
+const names={moon:'月面干扰',negative:'无月与仿月',altered:'局部改造',clean:'无扰动'};
+const types=new Map(rows.map(r=>[r.case,r.title]));
+for(const [key,title] of types)el('case').add(new Option(title,key));
+for(const s of new Set(rows.map(r=>r.source)))el('source').add(new Option(s,s));
+const count=rows.filter(r=>r.protected.stage==='done').length;
+el('counts').textContent=rows.length+' 个输入　·　'+count+' 个完成成片回读　·　'+(rows.length-count)+' 个未导出';
+const num=v=>v==null?'—':v.toFixed(2);
+function pair(r,k){return num(r[k])+' → '+num(r.protected[k])}
+function phase(r){return !r.level?'对照':r.group==='negative'?(r.level===1?'A':'B'):r.level===1?'轻':'重'}
+let mode='out',current;
+function openRow(r){
+  current=r;history.replaceState(null,'','#'+encodeURIComponent(r.id));
+  el('case').value=r.case;el('source').value=r.source;
+  el('level').replaceChildren(...rows.filter(x=>x.source===r.source&&x.case===r.case).map(x=>new Option(phase(x),x.level)));
+  el('level').value=r.level;
+  const p=r.protected;
+  const label=p.stage!=='done'?'未处理':p.selected_moons?'已选 '+p.selected_moons+' 个月盘':'未确认月面，保留原图';
+  el('facts').replaceChildren(node('strong',label),node('span',r.detail),node('span',r.width+' × '+r.height+'  ·  16 位'));
+  if(r.retained){const a=node('a','模拟 TIFF ↗');a.href='tiff/'+encodeURIComponent(r.id)+'.tif';el('facts').append(a)}
+  for(const b of document.querySelectorAll('[data-mode]'))b.setAttribute('aria-pressed',b.dataset.mode===mode);
+  const deck=el('deck');deck.replaceChildren();
+  for(const [i,title] of [r.level?'输入样本':'实拍输入','默认处理','仅处理月亮'].entries()){
+    const fig=node('figure','');fig.append(node('figcaption',title));
+    const sample=i===2?p:r;
+    if(!i||sample.stage==='done'){
+      const link=node('a','');link.target='_blank';
+      const suffix=i?mode:mode==='crop'?'detail':'in';
+      const pic=new Image();pic.alt=title;pic.src=(i===2?'protected/':'')+'images/'+encodeURIComponent(r.id)+'-'+suffix+'.jpg';
+      link.href=pic.src;link.append(pic);fig.append(link);
+    }else fig.append(node('p',sample.error));
+    deck.append(fig)
+  }
+  el('numbers').replaceChildren();
+  const facts=[['覆盖率 %', pair(r,'recall')],['交并比 %',pair(r,'iou')],['色度偏移 P95',pair(r,'ab95')],['地标位移 P95',p.shift95==null?'—':num(p.shift95)+' px'],['蒙版外改动',p.changed_outside==null?'—':p.changed_outside+' 像素']];
+  if(p.change_selected!=null)facts.push([p.group==='altered'?'改造区被选中':'遮挡或暗斑区被选中',num(p.change_selected)+'%']);
+  for(const [key,v] of facts){const card=node('article','');card.append(node('small',key),node('b',v));el('numbers').append(card)}
+  const notes=[names[r.group],r.registered?'地标定位成功':'无地标定位',p.method?({standard:'亮区统计',lroc:'LROC 匹配',unanchored:'局部独立校色'}[p.method]||p.method):p.error];
+  if(r.group==='altered')notes.push('整体定位不验证局部地貌真伪');
+  if(mode==='mask')notes.push('绿为覆盖，金为漏选，红为多选，紫为候选点或选区与已知干扰重叠');
+  el('note').textContent=[...notes,...(p.warnings||[])].join('  ·  ');
+  for(const tr of document.querySelectorAll('tbody tr'))tr.classList.toggle('active',tr.dataset.id===r.id)
+}
+for(const r of rows){
+  const tr=node('tr','');tr.dataset.id=r.id;const p=r.protected;
+  const a=node('a',r.title);a.href='#'+encodeURIComponent(r.id);
+  const first=node('td','');first.append(a);tr.append(first);
+  for(const v of [r.source,phase(r),p.selected_moons??'—',p.stage!=='done'?'未处理':p.registered?'有':'无',pair(r,'recall'),pair(r,'iou'),pair(r,'ab95'),num(p.shift95)])tr.append(node('td',v));
+  tr.onclick=e=>{e.preventDefault();openRow(r);window.scrollTo(0,0)};
+  document.querySelector('tbody').append(tr);
+}
+for(const k of ['case','source','level'])el(k).onchange=()=>{
+  const group=rows.filter(r=>r.case===el('case').value&&r.source===el('source').value);
+  openRow(group.find(r=>r.level===Number(el('level').value))||group.at(-1)||current)
+};
+for(const b of document.querySelectorAll('[data-mode]'))b.onclick=()=>{mode=b.dataset.mode;openRow(current)};
+openRow(rows.find(r=>r.id===decodeURIComponent(location.hash.slice(1)))||rows.find(r=>r.case==='gap'&&r.level===2)||rows[0]);
+</script>
+</html>

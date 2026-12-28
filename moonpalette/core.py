@@ -1,7 +1,7 @@
 """UI-independent analysis, reusable calibration and strip-wise rendering."""
 
 import math
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from typing import NamedTuple, Optional
 
 import cv2
@@ -10,12 +10,16 @@ import numpy as np
 from . import (
     __version__,
     direction,
+    discs,
+    eclipse,
     limb,
     limb_geometry,
     limb_reference,
     local,
     optics,
     orientation,
+    selection,
+    smoothing,
     surface,
 )
 from .analysis import (
@@ -31,12 +35,13 @@ from .analysis import (
     subtract,
 )
 from .crops import Image, match_source
-from .files import InputImage, linear, load, srgb
-from .geometry import ephemeris, register
+from .files import InputImage, encode, encode_cutout, linear, load, srgb
+from .geometry import ephemeris
 from .grading import Grade, apply_grade
 from .locator import locate
 from .matching import fit
 from .partial import Calibration, identity, local_fit, post_frame
+from .selection import register_disc
 
 # Display-only transforms of [ln(R/G), ln(B/G)], leaving neutral grey fixed.
 PALETTES = {
@@ -104,6 +109,10 @@ class Settings:
     flip_y: bool = False
     limb_mode: str = "adaptive"
     elevation: float = 0.0
+    moon_only: bool = False
+    # -1 regular image, 0 all confirmed discs, 1..9 one stable disc ID.
+    moon_index: int = -1
+    moon_edits: tuple = ()
 
     @classmethod
     def from_preset(cls, path, **overrides):
@@ -131,6 +140,7 @@ class Settings:
     def analysis_key(self):
         return (
             self.mode,
+            self.moon_index,
             self.calibration,
             self.encoding,
             self.ref_encoding,
@@ -151,6 +161,12 @@ class Settings:
         )
 
     def __post_init__(self):
+        if type(self.moon_index) is not int or not -1 <= self.moon_index <= 9:
+            raise ValueError("无效月盘编号")
+        if self.moon_index >= 0:
+            object.__setattr__(self, "moon_only", True)
+        if self.moon_edits != ():
+            object.__setattr__(self, "moon_edits", discs.validate(self, self.moon_edits))
         if type(self.elevation) not in (float, int) or not -500 <= self.elevation <= 10000:
             raise ValueError("观测点海拔应在 -500 到 10000 米之间")
         if self.limb_mode not in optics.MODES:
@@ -180,6 +196,7 @@ class Settings:
             "defringe",
             "flip_x",
             "flip_y",
+            "moon_only",
         ):
             if type(getattr(self, key)) is not bool:
                 raise ValueError("无效开关")
@@ -206,9 +223,11 @@ def effective_gain(frame, cfg):
 
 
 def effective_sigma(model, cfg):
-    if not cfg.auto_sigma or cfg.mode != "partial":
+    if not cfg.auto_sigma or cfg.mode == "post":
         return cfg.sigma
-    return min(12.0, cfg.sigma * (model.get("pose") or {}).get("chroma_scale", 1.0))
+    estimate = model.get("smoothing")
+    factor = estimate["scale"] if estimate else (model.get("pose") or {}).get("chroma_scale", 1.0)
+    return min(12.0, cfg.sigma * factor)
 
 
 def detail_gain(model, cfg):
@@ -261,6 +280,8 @@ def prepare_strip(
     if cfg.mode == "post":
         return ColorLayers(rgb)
     clean = subtract(rgb, frame.plane, start, height)
+    if frame.footer:
+        clean[max(0, frame.footer.start(height) - start) :] = 0
     aligned = _align_with_halo(clean, frame.offsets * scale, window)
     lum = luminance(aligned)
     sigma = effective_sigma(model, cfg) * scale
@@ -294,7 +315,8 @@ def prepare_strip(
     target = np.float32(model["target"])
     transform = np.float32(model["matrix"])
     corrected = cv2.transform(c - center, transform.T) + target
-    if model["field"]:
+    # A spatial polynomial fitted on one disc is not defined on its neighbours.
+    if model["field"] and not (cfg.moon_only and frame.moon[1] > 1):
         coeff = np.float32(model["field"])
         x = (np.arange(rgb.shape[1], dtype="f") + 0.5) * 2 / rgb.shape[1] - 1
         y = (np.arange(start, start + len(rgb), dtype="f") + 0.5) * 2 / height - 1
@@ -367,6 +389,9 @@ def prepare_strip(
         shadow = np.clip((support / frame.peak - 0.025) / 0.055, 0, 1)
         shadow *= np.clip(lum / (0.025 * frame.peak), 0, 1)
     highlight = np.clip((1 - rgb.max(2)) / 0.045, 0, 1)
+    if cfg.moon_only:
+        # The final compositor applies the mask once, after the entire grade.
+        return ColorLayers(clean, c, lum, shadow, highlight, None)
     alpha = cv2.GaussianBlur(mask.astype("f"), (0, 0), max(1.0, scale / frame.scale))
     # Smoothstep gives a flat interior, including when saturation is zero.
     alpha = alpha * alpha * (3 - 2 * alpha)
@@ -414,7 +439,7 @@ def develop_base(layers, frame, cfg):
     peak = color.max(2)
     gain = np.minimum(1, (1 - lum) / np.maximum(peak - lum, 1.0e-7))
     color = lum[..., None] + (color - lum[..., None]) * gain[..., None]
-    out = clean + (color - clean) * alpha[..., None]
+    out = color if alpha is None else clean + (color - clean) * alpha[..., None]
     return style_output(np.clip(out, 0, 1), cfg.order, negative)
 
 
@@ -424,31 +449,52 @@ def black_sky(rgb, frame, start=0, height=None):
     matte = frame.preview_matte((h, w)) if height is None else frame.negative_matte
     if matte is None:
         return rgb
-    if height is None:
-        return rgb * matte[..., None]
-    if matte.shape == (height, w):
-        matte = matte[start : start + h]
-    else:
-        # Map pixel centres in full-image coordinates. Only expand the rows
-        # needed by this strip, including its halo, regardless of export size.
-        rows = (np.arange(start, start + h) + 0.5) * (len(matte) / height) - 0.5
-        rows = np.clip(rows, 0, len(matte) - 1)
-        lo = rows.astype(int)
-        hi = np.minimum(lo + 1, len(matte) - 1)
-        weight = (rows - lo).astype("f")[:, None]
-        band = matte[lo] * (1 - weight) + matte[hi] * weight
-        matte = cv2.resize(band, (w, h), interpolation=cv2.INTER_LINEAR)
+    matte = selection.band(matte, (h, w), start, height)
     return rgb * matte[..., None]
 
 
-def finish(base, frame, cfg, start=0, height=None):
+def restore_footer(image, frame, start=0, height=None, original=None):
+    """Restore the source after all grading, before any canvas rotation."""
+    if not frame.footer:
+        return image
+    top = max(0, frame.footer.start(height or len(image)) - start)
+    if top >= len(image):
+        return image
+    if original is None:
+        original = frame.rgb
+        if original.shape != image.shape:
+            original = cv2.resize(original, image.shape[1::-1], interpolation=cv2.INTER_AREA)
+    # A no-op grade can return a cached base shared by multiple looks.
+    result = image.copy()
+    result[top:] = original[top:]
+    return result
+
+
+def composite(image, frame, cfg, start=0, height=None, original=None):
+    if not cfg.moon_only:
+        return restore_footer(image, frame, start, height, original)
+    if original is None:
+        original = frame.rgb
+        if original.shape != image.shape:
+            original = cv2.resize(original, image.shape[1::-1], interpolation=cv2.INTER_AREA)
+    alpha = selection.alpha(frame, image.shape[:2], start, height).astype("f") / 65535
+    result = original + (image - original) * alpha[..., None]
+    # Preserve the exact straight-alpha result in the opaque interior.
+    # Subtracting and adding the background can otherwise shift uint16 rounding.
+    np.copyto(result, image, where=(alpha == 1)[..., None])
+    return result
+
+
+def finish(base, frame, cfg, start=0, height=None, original=None, *, isolated=False):
     # A lifted curve endpoint must never brighten a masked sky pixel.
     image = apply_grade(base, cfg.grade)
-    return black_sky(image, frame, start, height) if cfg.invert == "negative_black" else image
+    if cfg.invert == "negative_black":
+        image = black_sky(image, frame, start, height)
+    return image if isolated else composite(image, frame, cfg, start, height, original)
 
 
-def develop(layers, frame, cfg, start=0, height=None):
-    return finish(develop_base(layers, frame, cfg), frame, cfg, start, height)
+def develop(layers, frame, cfg, start=0, height=None, original=None):
+    return finish(develop_base(layers, frame, cfg), frame, cfg, start, height, original)
 
 
 class Processor:
@@ -486,7 +532,7 @@ class Processor:
         # the preliminary framing estimate needs correction.
         resolved = self.input.resolve(cfg.encoding)
         image = preview(*resolved)
-        if framing(image) == "full":
+        if cfg.moon_index >= 0 or framing(self.input.photograph(image)) == "full":
             full = replace(cfg, mode="full", calibration=None)
             try:
                 frame = self._prepare(full, resolved, image)
@@ -514,6 +560,10 @@ class Processor:
         return self._prepare(cfg)
 
     def _prepare(self, cfg, resolved=None, image=None, match=None):
+        if cfg.moon_edits and (
+            not self.input.multiple or cfg.moon_edits[-1].moon_index > self.input.multiple.count
+        ):
+            raise ValueError("月盘编号超出识别范围")
         key = cfg.analysis_key
         # An explicit manual load can supply the same profile previously found
         # in a group, but it must not retain that group's pose or source index.
@@ -523,10 +573,15 @@ class Processor:
             or (resolved is not None and self.model.get("source_match"))
         ):
             raw, enc = resolved if resolved is not None else self.input.resolve(cfg.encoding)
+            moons = None
+            if cfg.moon_index >= 0:
+                if self.input.multiple is None:
+                    raise ValueError("未确认多个独立月盘，请重新导入照片")
+                moons = self.input.multiple.select(cfg.moon_index)
             if self.ref_input is not None and cfg.mode != "full":
                 raise ValueError("参考图匹配仅用于整月模式")
             if cfg.mode == "post":
-                src = post_frame(raw, enc)
+                src = post_frame(raw, enc, self.input.footer)
             else:
                 src = analyse(
                     raw,
@@ -536,7 +591,14 @@ class Processor:
                     cfg.protect,
                     partial=cfg.mode == "partial",
                     rgb=image,
+                    footer=self.input.footer,
+                    focus=moons.labels == cfg.moon_index if cfg.moon_index > 0 else None,
                 )
+            src.eclipse = self.input.eclipse
+            if src.eclipse:
+                src.notes.append(eclipse.NOTES[src.eclipse])
+                if cfg.mode != "post":
+                    eclipse.extend_shadow(src)
             if cfg.encoding == "auto" and self.input.warning:
                 src.notes.append(self.input.warning)
             pose = ref_pose = ref = None
@@ -545,7 +607,7 @@ class Processor:
                 and not cfg.calibration
                 and (cfg.use_anchor or self.ref_input is not None)
             ):
-                locate_fn = locate if cfg.mode == "partial" else register
+                locate_fn = locate if cfg.mode == "partial" else register_disc
                 pose = locate_fn(
                     src, ephemeris(cfg.when, cfg.lat, cfg.lon, cfg.elevation) if cfg.when else None
                 )
@@ -556,11 +618,18 @@ class Processor:
                 if cfg.ref_crop != "full":
                     mid = other.shape[1] // 2
                     other = other[:, :mid] if cfg.ref_crop == "left" else other[:, mid:]
-                ref = analyse(other, ref_enc, cfg.auto_align, cfg.remove_sky, cfg.protect)
+                ref = analyse(
+                    other,
+                    ref_enc,
+                    cfg.auto_align,
+                    cfg.remove_sky,
+                    cfg.protect,
+                    footer=self.ref_input.footer,
+                )
                 if cfg.ref_encoding == "auto" and self.ref_input.warning:
                     ref.notes.append(self.ref_input.warning)
                 if pose or cfg.ref_when:
-                    ref_pose = register(
+                    ref_pose = register_disc(
                         ref,
                         ephemeris(cfg.ref_when, cfg.ref_lat, cfg.ref_lon) if cfg.ref_when else None,
                     )
@@ -590,6 +659,14 @@ class Processor:
             self.model = dict(model, pose=pose, reference_pose=ref_pose)
             if match:
                 match[0].inherit(src, self.model, match[1], raw.shape)
+                self.model["smoothing"] = match[0].model.get("smoothing")
+            elif cfg.mode != "post" and not cfg.calibration:
+                self.model["smoothing"] = smoothing.estimate(
+                    raw, enc, src, pose, cfg.mode == "partial"
+                )
+            src.moon_pose = self.model.get("pose")
+            if moons is not None:
+                src.moon = moons
             self.source = src
             self._optical = None
             self._arc = None
@@ -624,7 +701,17 @@ class Processor:
 
     def transform(self, cfg):
         self.prepare(cfg)
-        return orientation.plan(cfg, self.model.get("pose"), self.raw.shape)
+        pose = self.input.multiple.pose if cfg.moon_index > 0 else self.model.get("pose")
+        return orientation.plan(cfg, pose, self.raw.shape)
+
+    def disc_labels(self, cfg, shape=None):
+        """Preview-only ID plane in the same orientation as the displayed photo."""
+        if cfg.moon_index < 0:
+            return None
+        labels = self.prepare(cfg).moon.labels
+        if shape and shape != labels.shape:
+            labels = cv2.resize(labels, shape[::-1], interpolation=cv2.INTER_NEAREST)
+        return orientation.apply(labels, self.transform(cfg), labels=True)
 
     def report(self, cfg):
         f = self.prepare(cfg)
@@ -646,12 +733,19 @@ class Processor:
             model["warnings"] = model["warnings"] + ["未检出可靠月缘光学差异，" + fallback]
         if transform["warning"]:
             model["warnings"] = model["warnings"] + [transform["warning"]]
+        if cfg.moon_only and not f.moon[1]:
+            model["warnings"] = model["warnings"] + ["无法确认月面，已保留原图"]
         return dict(
+            eclipse=f.eclipse,
+            monochrome=self.input.monochrome,
+            detected_moons=self.input.multiple.count if cfg.moon_index >= 0 else None,
+            selected_moons=f.moon[1] + len(cfg.moon_edits) if cfg.moon_only else None,
+            cutout_format=self.input.cutout_format,
             orientation=transform,
             optics=diagnostics,
             limb_arc=arc.report() if arc else None,
             version=__version__,
-            settings=asdict(cfg),
+            settings=discs.report(cfg),
             tone_gain=effective_gain(f, cfg),
             stretch_peak=f.stretch_peak or f.peak,
             detail_cap=detail_gain(self.model, cfg) * cfg.strength,
@@ -669,6 +763,7 @@ class Processor:
             else 0,
             limb_width_px=band.width if band else 0,
             input_profile=self.input.description(cfg.encoding),
+            protected_footer_rows=f.footer.height - f.footer.top if f.footer else 0,
             reference_profile=self.ref_input.description(cfg.ref_encoding)
             if self.ref_input
             else None,
@@ -687,7 +782,7 @@ class Processor:
         arc = self.limb_arc(cfg)
         return prepare_strip(
             f.rgb,
-            f.body,
+            f.coverage,
             f,
             self.model,
             cfg,
@@ -705,6 +800,7 @@ class Processor:
 
     def orient_preview(self, cfg, before, after, valid):
         transform = self.transform(cfg)
+        after = discs.preview(self, cfg, after)
         return tuple(orientation.apply(a, transform) for a in (before, after, valid))
 
     def render(self, cfg, strip=256, *, rows=None):
@@ -720,7 +816,48 @@ class Processor:
             raise ValueError("无效渲染范围")
         return orientation.apply(self._native(cfg, strip, None), transform)[top:bottom]
 
-    def _native(self, cfg, strip, rows):
+    def encode_render(self, cfg, rgb, fmt):
+        """Encode a full render, preserving untouched sRGB samples exactly."""
+        transform = self.transform(cfg)
+        if cfg.moon_only and fmt in ("png", "tiff") and self.encoding == "srgb":
+            # A linear uint16 round trip loses up to six sRGB codes near
+            # black. Restore original codes when no resampling is required.
+            matrix = np.asarray(transform["matrix"])
+            if np.array_equal(matrix, matrix.round()):
+                alpha = self.export_alpha(cfg)
+                background = orientation.apply(self.raw, transform)
+                return encode(
+                    rgb, fmt, background=background, alpha=orientation.apply(alpha, transform)
+                )
+        return encode(rgb, fmt)
+
+    def export_alpha(self, cfg):
+        return selection.alpha(
+            self.source, self.raw.shape[:2], height=len(self.raw), matte=discs.matte(self, cfg)
+        )
+
+    def export(self, cfg, fmt):
+        if fmt not in ("mask", "cutout", "original"):
+            return self.encode_render(cfg, self.render(cfg), fmt)
+        transform = self.transform(cfg)
+        w, h = transform["output_size"]
+        if w * h > 200_000_000:
+            raise ValueError("旋转后画布超过 2 亿像素，请缩小原片或使用直角旋转")
+        if not self.source.moon[1]:
+            raise ValueError("无法确认月面，未导出蒙版或透明图")
+        alpha = self.export_alpha(cfg)
+        alpha = orientation.apply(alpha, transform)
+        if fmt == "mask":
+            return cv2.imencode(".png", alpha)[1].tobytes()
+        if fmt == "original":
+            rgb = self.input.raw
+        else:
+            rgb = self._native(replace(cfg, moon_only=True), 256, None, isolated=True)
+        return encode_cutout(
+            orientation.apply(rgb, transform), alpha, self.input, fmt == "original"
+        )
+
+    def _native(self, cfg, strip, rows, *, isolated=False):
         f = self.prepare(cfg)
         h, w = self.raw.shape[:2]
         sigma = effective_sigma(self.model, cfg)
@@ -738,7 +875,7 @@ class Processor:
             margin = max(
                 margin, 4 + math.ceil(4 * max(h, w, self.model.get("field_size", 0)) / 360)
             )
-        mask = cv2.resize(f.body, (w, h), interpolation=cv2.INTER_NEAREST)
+        mask = cv2.resize(f.coverage, (w, h), interpolation=cv2.INTER_NEAREST)
         optical = self.optical_profile(cfg)
         arc = self.limb_arc(cfg)
         band = arc.band(f, effective_sigma(self.model, cfg), (w, h)) if arc else None
@@ -774,7 +911,7 @@ class Processor:
                 optical,
                 window,
             )
-            piece = develop(layers, f, cfg, a, h)
+            piece = finish(develop_base(layers, f, cfg), f, cfg, a, h, rgb, isolated=isolated)
             first, last = max(i, top), min(j, bottom)
             out[first - top : last - top] = np.rint(piece[first - a : last - a] * 65535)
-        return out
+        return discs.native(self, cfg, out, strip, rows, isolated)

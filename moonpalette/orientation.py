@@ -63,7 +63,7 @@ def plan(cfg, pose, shape):
     )
 
 
-def apply(image, transform):
+def apply(image, transform, *, labels=False):
     if not transform["changed"]:
         return image
     m = np.asarray(transform["matrix"])
@@ -74,12 +74,12 @@ def apply(image, transform):
         return np.ascontiguousarray(image[::y, ::x])
     w, h = size(m, image.shape)
     offset = (np.array([w, h]) - 1 - m @ (np.array(image.shape[1::-1]) - 1)) / 2
-    mask = image.ndim == 2
+    mask = image.dtype == np.bool_
     result = cv2.warpAffine(
         image.astype("uint8") if mask else image,
         np.column_stack((m, offset)),
         (w, h),
-        flags=cv2.INTER_NEAREST if mask else cv2.INTER_CUBIC,
+        flags=cv2.INTER_NEAREST if mask or labels else cv2.INTER_CUBIC,
     )
     if mask:
         return result.astype(image.dtype)

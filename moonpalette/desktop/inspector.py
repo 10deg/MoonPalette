@@ -253,6 +253,10 @@ class Inspector(W.QWidget):
             ),
         )
         base = self.panel("base", "基础调整", reset=self.reset_base)
+        self.moon_only = Toggle("仅处理月亮", lambda v: h.change(moon_only=v))
+        self.moon_only.setToolTip("仅在识别出的月面应用校色和后期，保留天空和前景")
+        self.moon_status = label("", "muted")
+        add(base, add(box(), label("仅处理月亮"), None, self.moon_status, self.moon_only))
         self.stretch = Toggle("自动拉伸明度", lambda v: h.change(stretch=v))
         self.stretch_row = add(box(), label("自动拉伸明度"), None, self.stretch)
         self.sat = Adjust(
@@ -269,10 +273,11 @@ class Inspector(W.QWidget):
             "校色强度", 0, 100, lambda v: h.change(strength=v / 100), 100, 0, "%"
         )
         self.sigma = Adjust(
-            "色彩平滑", 0, 12, lambda v: h.change(sigma=v, auto_sigma=False), 2.5, 1, "px"
+            "色度平滑", 0, 12, lambda v: h.change(sigma=v, auto_sigma=False), 2.5, 1, "px"
         )
-        self.adaptive = Toggle("按局部比例自动平滑", lambda checked: h.change(auto_sigma=checked))
-        self.adaptive_row = add(box(), label("按局部比例自动平滑"), None, self.adaptive)
+        self.adaptive = Toggle("自适应色度平滑", lambda checked: h.change(auto_sigma=checked))
+        self.adaptive.setToolTip("根据原片月盘直径和高频锐化程度调整平滑半径。关闭后可手动设置。")
+        self.adaptive_row = add(box(), label("自适应色度平滑"), None, self.adaptive)
         add(base, self.stretch_row, self.sat, self.strength, self.adaptive_row, self.sigma)
 
         names = dict(
@@ -414,18 +419,37 @@ class Inspector(W.QWidget):
     def sync_adaptive(self):
         s = self.host.scene
         f = self.host.frame
-        auto = (
-            self.host.current_frame()
-            and f.modes[self.host.index] == "partial"
-            and not s.cfg.calibration
-            and not f.report.get("source_match")
-        )
+        auto = self.host.current_frame() and not s.post and bool(f.report.get("smoothing"))
         self.adaptive_row.setVisible(bool(auto))
         self.adaptive.setChecked(s.cfg.auto_sigma)
         self.sigma.setEnabled(not auto or not s.cfg.auto_sigma)
         self.sigma.set(f.report["chroma_sigma_px"] if auto and s.cfg.auto_sigma else s.cfg.sigma)
+        if auto:
+            info = f.report["smoothing"]
+            self.sigma.setToolTip(
+                f"月盘直径约 {info['diameter_px']:.0f} px · 高频补偿 ×{info['sharpening_gain']:.2f}"
+            )
+        else:
+            self.sigma.setToolTip("")
 
     def show_frame(self, frame):
+        count = frame.report.get("selected_moons")
+        lunar = []
+        if frame.report.get("monochrome"):
+            lunar.append("黑白素材")
+        if frame.report.get("eclipse"):
+            lunar.append("疑似血月" if frame.report["eclipse"] == "blood" else "疑似月偏食")
+        if frame.report.get("detected_moons"):
+            number = frame.report["settings"]["moon_index"]
+            lunar.append(
+                f"已处理 {count}/{frame.report['detected_moons']}"
+                if number
+                else f"全部 {count} 个月盘"
+            )
+        elif count is not None:
+            lunar.append(f"已识别 {count} 个月盘" if count else "未确认，保留原图")
+        self.moon_status.setText(" · ".join(lunar))
+        self.moon_status.setVisible(bool(lunar))
         self.effect.setIcon(G.QIcon(thumbnail(frame.after, 86, 86)))
         self.curves.plot.counts = frame.counts
         self.curves.plot.update()
@@ -451,6 +475,10 @@ class Inspector(W.QWidget):
                 panel.reset.setEnabled(can)
         for item in (self.stretch_row, self.sigma, self.strength):
             item.setVisible(not s.post)
+        multi = loaded and s.photos[self.host.index].moon_index >= 0
+        self.moon_only.setEnabled(not multi)
+        self.moon_only.setChecked(bool(multi or cfg.moon_only))
+        self.moon_status.setVisible(loaded and bool(self.moon_status.text()))
         self.stretch.setChecked(cfg.stretch)
         self.sat.set(cfg.saturation)
         self.sat.track.reset = 10 if s.post else 60

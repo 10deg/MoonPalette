@@ -12,10 +12,12 @@ import numpy as np
 from .analysis import Frame, luminance, preview
 
 
-def post_frame(raw, encoding):
+def post_frame(raw, encoding, footer=None):
     """No segmentation, sky subtraction, channel resampling or calibration."""
     rgb = preview(raw, encoding)
     body = np.ones(rgb.shape[:2], "u1")
+    if footer:
+        body[footer.start(len(rgb)) :] = 0
     return Frame(
         rgb,
         np.zeros((3, 3), "f"),
@@ -27,6 +29,8 @@ def post_frame(raw, encoding):
         max(rgb.shape) / max(raw.shape),
         [],
         [0, 0],
+        footer=footer,
+        coverage=body,
     )
 
 

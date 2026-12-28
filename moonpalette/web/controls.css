@@ -134,3 +134,55 @@ input[role='switch']:hover {
     transition: none !important;
   }
 }
+
+.importCheck {
+  box-sizing: border-box;
+  width: min(390px, 94vw);
+  max-height: 92vh;
+  padding: 18px;
+  border: 1px solid #42464c;
+  border-radius: 14px;
+  background: #191b1e;
+  color: #f2f2f4;
+  font-size: 14px;
+  overflow: auto;
+}
+.importCheck::backdrop { background: #000b; }
+.importCheck strong { font-size: 17px; }
+.importCheck img {
+  display: block;
+  width: 100%;
+  height: min(34vh, 230px);
+  margin: 12px 0;
+  object-fit: contain;
+  background: black;
+  border-radius: 6px;
+}
+.importCheck b { overflow-wrap: anywhere; }
+.importCheck p { margin: 8px 0 18px; line-height: 1.65; color: #c2c6cd; }
+.importCheck div { display: flex; justify-content: flex-end; gap: 10px; }
+.importCheck button { padding: 0 14px; min-height: 34px; }
+
+.importCheck div { flex-wrap: wrap; }
+#discBar {
+  position: absolute;
+  z-index: 3;
+  left: 50%;
+  top: 10px;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  background: #171b21ed;
+  border: 1px solid #ffffff29;
+  border-radius: 10px;
+  padding: 5px 10px;
+  color: #eef2f6;
+  font-size: 13px;
+  cursor: default;
+  white-space: nowrap;
+}
+#discBar[hidden], #discBar label[hidden] { display: none; }
+#discBar label { display: flex; align-items: center; gap: 5px; margin: 0; cursor: pointer; }
+#discBar select { min-height: 28px; color: inherit; background-color: #2c323a; padding: 2px 22px 2px 8px; }
+#discBar input { accent-color: #55e5d1; }

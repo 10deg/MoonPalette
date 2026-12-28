@@ -803,12 +803,17 @@ dialog.exporting #details {
 dialog.exporting :is(h2, .actions) {
   padding: 8px 14px;
 }
+#discExportHint,
 #outputName {
   margin: 0 0 9px;
   font-size: 12px;
   line-height: 18px;
   overflow-wrap: anywhere;
 }
+#discExportHint {
+  color: #b7c8dd;
+}
+#discExport,
 #exportScope {
   margin: 0 0 8px;
 }

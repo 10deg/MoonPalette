@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 from dataclasses import asdict, replace
 from functools import lru_cache
 from pathlib import Path
@@ -7,12 +8,57 @@ from pathlib import Path
 from . import optics
 from .core import INVERT, ORDERS, PALETTES, Processor, Settings
 from .crops import Disc
-from .files import encode, load
+from .eclipse import NOTES
+from .files import load, output_extension
 from .orientation import MODES
 from .partial import Calibration
 
 
-def _auto_inputs(paths, defaults):
+def _preflight(args):
+    paths = list(args.images)
+    if getattr(args, "reference", None):
+        paths.append(args.reference)
+    for path in paths:
+        photo = load(path)
+        if photo.monochrome and path in args.images and getattr(args, "mode", None) != "post":
+            note = f"{path.name} · 黑白素材，彩月增强无法恢复原始颜色。"
+            if (
+                sys.stdin.isatty()
+                and args.cmd == "process"
+                and args.mode == "auto"
+                and not (args.reference or args.calibration or args.save_calibration)
+            ):
+                scope = "这批照片" if len(args.images) > 1 else "这张照片"
+                answer = input(note + f" {scope}是否切换到仅后期？[y/N] ")
+                if answer.strip().lower() in ("y", "yes", "是"):
+                    args.mode = "post"
+            else:
+                print(note + " 如需仅后期，可使用 process --mode post。", file=sys.stderr)
+        if args.allow_blood_moon or photo.eclipse != "blood":
+            continue
+        note = f"{path.name} · {NOTES['blood']}"
+        if not sys.stdin.isatty():
+            raise ValueError(note + " 如确认继续，请添加 --allow-blood-moon")
+        if input(note + " 继续处理？[y/N] ").strip().lower() not in ("y", "yes", "是"):
+            raise ValueError("已取消处理")
+
+
+def _observation(cfg, image, flags=None, prefix=""):
+    """Apply file defaults once, before fitting. Explicit observations win."""
+    if not getattr(cfg, prefix + "when") and image.capture:
+        fields = image.capture.fields(prefix)
+        # A coordinate override, including zero, can accompany the file time.
+        for axis in ("lat", "lon"):
+            key = prefix + axis
+            if getattr(flags, key, None) is not None:
+                del fields[key]
+        cfg = replace(cfg, **fields)
+    if not prefix and cfg.orientation in ("zenith", "celestial") and not cfg.when:
+        raise ValueError("未识别到观测信息，天顶朝上或北天极朝上需要 --when、--lat 和 --lon")
+    return cfg
+
+
+def _auto_inputs(paths, defaults, flags=None):
     """Allow a crop to precede its source without holding a whole directory in RAM."""
     excluded = set()
 
@@ -20,7 +66,7 @@ def _auto_inputs(paths, defaults):
     @lru_cache(maxsize=3)
     def plan(i):
         job = Processor.from_files(paths[i])
-        cfg, crop = job.plan_auto(defaults)
+        cfg, crop = job.plan_auto(_observation(defaults, job.input, flags))
         if crop is not None:
             excluded.add(i)
         return job, cfg, crop
@@ -57,6 +103,8 @@ def _settings(args, **options):
         "stretch",
         "defringe",
         "auto_sigma",
+        "moon_only",
+        "moon_index",
     ):
         value = getattr(args, key, None)
         if value is not None:
@@ -100,21 +148,26 @@ def _joint(args):
         replace(defaults, when=t, lat=lat, lon=lon)
         for t, lat, lon in zip(args.when or [""] * n, expand(args.lat), expand(args.lon))
     ]
-    ext = ".png" if args.format == "png" else ".tif"
-    files = [args.out / f"{i:02d}_{path.stem}_joint{ext}" for i, path in enumerate(args.images, 1)]
+    jobs = [Processor.from_files(p) for p in args.images]
+    files = [
+        args.out
+        / f"{i:02d}_{path.stem}_joint.{output_extension(args.format, job.input.cutout_format)}"
+        for i, (path, job) in enumerate(zip(args.images, jobs), 1)
+    ]
     info, sites = args.out / "joint.json", args.out / "consensus.csv"
     for path in files + [info, sites]:
         if path.exists():
             raise ValueError(f"目标文件已存在 {path}")
+    settings = [_observation(c, p.input, args) for c, p in zip(settings, jobs)]
     result = calibrate(
-        [Processor.from_files(p) for p in args.images],
+        jobs,
         # As in the studio, fit at full strength and scale only the final render.
         [replace(cfg, strength=1.0) for cfg in settings],
         algorithm=args.algorithm,
     )
     args.out.mkdir(parents=True, exist_ok=True)
     for file, proc, cfg in zip(files, result.calibrated, settings):
-        file.write_bytes(encode(proc.render(cfg), args.format))
+        file.write_bytes(proc.export(cfg, args.format))
         print(file, *proc.report(cfg)["warnings"])
     doc = replace(result, settings=settings).report()
     for r, name, path in zip(doc["observations"], args.images, files):
@@ -150,14 +203,17 @@ def main():
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--encoding", choices=["auto", "linear", "srgb"], default="auto")
     run.add_argument("--ref-encoding", choices=["auto", "linear", "srgb"], default="auto")
-    run.add_argument("--format", choices=["linear", "tiff", "png"], default="tiff")
+    run.add_argument(
+        "--format", choices=["linear", "tiff", "png", "mask", "cutout", "original"], default="tiff"
+    )
     run.add_argument("--sigma", type=float)
+    run.add_argument("--moon-index", type=int, help="多月盘照片中选择一个月盘，0 表示全部统一处理")
     run.add_argument(
         "--fixed-sigma",
         action="store_false",
         dest="auto_sigma",
         default=None,
-        help="Keep the exact chroma smoothing radius for independent lunar crops",
+        help="Keep the exact chroma smoothing radius regardless of scale and sharpening",
     )
     run.add_argument("--saturation", type=float)
     run.add_argument("--strength", type=float)
@@ -216,10 +272,19 @@ def main():
     )
     multi.add_argument("--saturation", type=float)
     multi.add_argument("--sigma", type=float)
+    multi.add_argument("--fixed-sigma", action="store_false", dest="auto_sigma", default=None)
     multi.add_argument("--encoding", choices=["auto", "linear", "srgb"], default="auto")
-    multi.add_argument("--format", choices=["tiff", "linear", "png"], default="tiff")
+    multi.add_argument(
+        "--format", choices=["tiff", "linear", "png", "mask", "cutout", "original"], default="tiff"
+    )
     multi.add_argument("--out", required=True, type=Path)
     for command in (run, multi):
+        command.add_argument(
+            "--allow-blood-moon", action="store_true", help="确认继续处理疑似血月照片"
+        )
+        command.add_argument(
+            "--moon-only", action="store_true", help="只在识别的月面应用处理，保留其他区域"
+        )
         command.add_argument(
             "--grade", type=Path, help="载入 MoonPalette 后期预设（JSON），显式参数优先"
         )
@@ -253,10 +318,9 @@ def main():
             help="Stretch luminance and enhance chroma (default 6x)",
         )
     args = parser.parse_args()
-    if getattr(args, "orientation", None) in ("zenith", "celestial") and not args.when:
-        parser.error("天顶朝上或北天极朝上需要 --when、--lat 和 --lon")
     if args.cmd == "joint":
         try:
+            _preflight(args)
             return _joint(args)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
@@ -277,6 +341,7 @@ def main():
             or args.save_calibration.exists()
         ):
             parser.error("请用一张整月图导出参数到新文件")
+        _preflight(args)
         defaults = _settings(
             args,
             ref_encoding=args.ref_encoding,
@@ -297,8 +362,10 @@ def main():
             ref_crop=args.ref_crop,
         )
         ref = load(args.reference) if args.reference else None
+        if ref:
+            defaults = _observation(defaults, ref, args, "ref_")
         auto_group = (
-            _auto_inputs(args.images, defaults)
+            _auto_inputs(args.images, defaults, args)
             if args.mode == "auto"
             and len(args.images) > 1
             and ref is None
@@ -308,17 +375,21 @@ def main():
         )
         args.out.mkdir(parents=True, exist_ok=True)
         for file in args.images:
-            base = args.out / (file.stem + "_palette")
-            dst = Path(str(base) + (".png" if args.format == "png" else ".tif"))
-            sidecar = Path(str(base) + ".json")
-            if dst.exists() or sidecar.exists():
-                parser.error(f"目标文件已存在 {base}")
             if auto_group is not None:
                 proc, cfg = next(auto_group)
             else:
                 proc = Processor(load(file), ref)
-                cfg = proc.prepare_auto(defaults) if args.mode == "auto" else defaults
-            result = proc.render(cfg)
+                cfg = _observation(defaults, proc.input, args)
+                if args.mode == "auto":
+                    cfg = proc.prepare_auto(cfg)
+            suffix = args.format if args.format in ("mask", "cutout", "original") else "palette"
+            target = f"_moon{cfg.moon_index}" if cfg.moon_index > 0 else ""
+            base = args.out / (file.stem + target + "_" + suffix)
+            dst = Path(str(base) + "." + output_extension(args.format, proc.input.cutout_format))
+            sidecar = Path(str(base) + ".json")
+            if dst.exists() or sidecar.exists():
+                parser.error(f"目标文件已存在 {base}")
+            result = proc.export(cfg, args.format)
             report = dict(
                 proc.report(cfg),
                 source=file.name,
@@ -336,7 +407,7 @@ def main():
                     parser.error("整月参数路径与输出冲突")
                 with args.save_calibration.open("x") as f:
                     json.dump(profile, f)
-            dst.write_bytes(encode(result, args.format))
+            dst.write_bytes(result)
             sidecar.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf8")
             print(dst, *report["warnings"])
     except (OSError, ValueError) as exc:

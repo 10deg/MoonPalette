@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 import cv2
 import numpy as np
 
-from . import orientation
+from . import discs
 from .analysis import framing, preview
 from .assets import asset, check_desktop_assets
 from .core import (
@@ -27,12 +27,13 @@ from .core import (
     Processor,
     Settings,
     black_sky,
+    composite,
     develop,
     develop_base,
     finish,
     style_output,
 )
-from .files import encode, load
+from .files import load, output_extension
 from .grading import apply_grade
 from .joint import calibrate
 from .matching import anchor
@@ -41,12 +42,14 @@ from .preview import (
     PreviewCache,
     appearance,
     display,
+    display_variant,
     edge_sample,
     film_preview,
     graded_preview,
     studio_batch,
 )
 from .preview import reduced_layers as reduced_layers
+from .seestar import read_capture
 
 ROOT = Path(__file__).parent
 STATIC = {
@@ -58,6 +61,7 @@ STATIC = {
     "/grading.css": ("grading.css", "text/css"),
     "/controls.css": ("controls.css", "text/css"),
     "/capture.js": ("capture.js", "text/javascript"),
+    "/disc-picker.js": ("disc-picker.js", "text/javascript"),
     "/grading.js": ("grading.js", "text/javascript"),
     "/effects.js": ("effects.js", "text/javascript"),
     "/studio.css": ("studio.css", "text/css"),
@@ -80,6 +84,8 @@ def view(proc, cfg, initial, cache=None, studio=False):
     before, out, valid = graded_preview(proc, cfg, cache)
     rgb = display(out)
     result = dict(after=url(rgb), report=proc.report(cfg))
+    if cfg.moon_index > 0:
+        result["disc_map"] = url(proc.disc_labels(cfg))
     if not studio:
         result["hist"] = [
             np.bincount(c[valid] // 2, minlength=128).tolist() for c in cv2.split(rgb)
@@ -97,7 +103,7 @@ def inspect_image(payload):
     raw, encoding = source.resolve("auto")
     image = preview(raw, encoding)
     # Keep the legacy border hint separate from the fit's padding and radius checks.
-    kind = framing(image, check_padding=False)
+    kind = framing(source.photograph(image), check_padding=False)
     return json.dumps(
         dict(
             before=url(display(image)),
@@ -106,7 +112,11 @@ def inspect_image(payload):
             size=list(raw.shape[1::-1]),
             dtype=str(source.raw.dtype),
             profile=source.description("auto"),
+            capture=source.capture.web() if source.capture else None,
             warning=source.warning,
+            eclipse=source.eclipse,
+            monochrome=source.monochrome,
+            detected_moons=source.multiple.count if source.multiple else None,
         )
     ).encode()
 
@@ -117,7 +127,7 @@ def palette_cards(proc, cfg, cache):
     cards = {}
     for name in PALETTES:
         image = develop(layers, proc.source, replace(cfg, palette=name))
-        cards[name] = url(display(orientation.apply(image, transform)))
+        cards[name] = url(display_variant(proc, cfg, image, transform))
     return json.dumps(cards).encode()
 
 
@@ -133,7 +143,7 @@ def look_cards(proc, cfg, payload, cache):
         if not isinstance(row, dict) or set(row) != {"palette", "order", "invert", "grade"}:
             raise ValueError("配色参数不完整")
         image = develop(layers, proc.source, replace(cfg, **row))
-        cards.append(url(display(orientation.apply(image, transform))))
+        cards.append(url(display_variant(proc, cfg, image, transform)))
     return json.dumps(cards).encode()
 
 
@@ -147,7 +157,7 @@ def mixer_cards(proc, cfg, payload, cache=None):
     base = develop_base(layers, proc.source, cfg)
     transform = proc.transform(cfg)
     cards = [
-        url(display(orientation.apply(finish(base, proc.source, replace(cfg, grade=g)), transform)))
+        url(display_variant(proc, cfg, finish(base, proc.source, replace(cfg, grade=g)), transform))
         for g in grades
     ]
     return json.dumps(cards).encode()
@@ -167,13 +177,17 @@ def variations(proc, cfg, cache=None):
     ):
         for order in ORDERS:
             graded = apply_grade(style_output(base, order, False), cfg.grade)
-            cards[mode][order] = url(display(orientation.apply(graded, transform)))
+            cards[mode][order] = url(
+                display_variant(proc, cfg, composite(graded, proc.source, cfg), transform)
+            )
             if mode == "negative":
                 masked = black_sky(graded, proc.source)
                 cards["negative_black"][order] = (
                     cards[mode][order]
                     if masked is graded
-                    else url(display(orientation.apply(masked, transform)))
+                    else url(
+                        display_variant(proc, cfg, composite(masked, proc.source, cfg), transform)
+                    )
                 )
     return json.dumps(cards).encode()
 
@@ -206,10 +220,17 @@ def studio_view(result, settings, token, cache=None, active=0, film=False):
                 proxy=proxy,
                 before=url(display(before)) if proxy or doc["orientation"]["changed"] else None,
                 after=url(display(after)),
+                disc_map=url(proc.disc_labels(cfg)) if cfg.moon_index > 0 and not proxy else None,
                 report={
                     k: doc.get(k)
                     for k in (
                         "warnings",
+                        "eclipse",
+                        "monochrome",
+                        "detected_moons",
+                        "smoothing",
+                        "cutout_format",
+                        "selected_moons",
                         "method",
                         "pairs",
                         "settings",
@@ -253,7 +274,7 @@ class JointWorkspace:
         self.result = None
         self.post_only = None
 
-    def run(self, route, token, cfg, payload, query, metadata):
+    def run(self, route, token, cfg, payload, query, metadata, disc_settings=None):
         if route == "/joint/fit":
             rows = json.loads(metadata)
             if not isinstance(rows, list) or len(rows) < 2:
@@ -276,6 +297,7 @@ class JointWorkspace:
                     replace(
                         cfg,
                         when=row.get("when", ""),
+                        moon_index=row.get("moon_index", -1),
                         lat=float(row.get("lat", 0)),
                         lon=float(row.get("lon", 0)),
                         elevation=float(row.get("elevation", 0)),
@@ -329,7 +351,14 @@ class JointWorkspace:
             if self.post_only is None:
                 jobs = [Processor(p.input) for p in result.independent]
                 settings = [
-                    replace(cfg, when=c.when, lat=c.lat, lon=c.lon, elevation=c.elevation)
+                    replace(
+                        cfg,
+                        when=c.when,
+                        lat=c.lat,
+                        lon=c.lon,
+                        elevation=c.elevation,
+                        moon_index=c.moon_index,
+                    )
                     for c in result.settings
                 ]
                 self.post_only = studio_batch(jobs, settings, "surface")
@@ -341,6 +370,17 @@ class JointWorkspace:
                 raise ValueError("独立处理没有共同位置")
             return result.site_csv()
         settings = [appearance(c, cfg) for c in result.settings]
+        # Per-file looks must survive proxy refreshes and switching the active
+        # photo. Joint fitting and global canvas controls remain shared.
+        if disc_settings:
+            if not isinstance(disc_settings, dict):
+                raise ValueError("无效月盘设置")
+            for j, opt in enumerate(settings):
+                key = str(j) if opt.moon_index > 0 else "shared"
+                look = disc_settings.get(key, {})
+                if not isinstance(look, dict) or set(look) - set(discs.CONTROLS) - {"moon_edits"}:
+                    raise ValueError("无效月盘调整参数")
+                settings[j] = replace(opt, **look)
         fmt = query.get("fmt", ["tiff"])[0]
         if route in (
             "/joint/export",
@@ -365,25 +405,28 @@ class JointWorkspace:
                 return palette_cards(result.calibrated[i], settings[i], self.cache)
             if route == "/joint/mixers":
                 return mixer_cards(result.calibrated[i], settings[i], payload, self.cache)
-            return encode(result.calibrated[i].render(settings[i]), fmt)
+            return discs.export(
+                result.calibrated[i], settings[i], fmt, query.get("scope", ["merged"])[0]
+            )
         if route == "/joint/archive":
             # Keep archive names independent of user-provided paths.
             if (
                 sum(
-                    np.prod(p.transform(c)["output_size"]) * 6
+                    np.prod(p.transform(c)["output_size"])
+                    * (16 if fmt == "original" else 8 if fmt == "cutout" else 6)
                     for p, c in zip(result.calibrated, settings)
                 )
                 > 640 * 1024**2
             ):
                 raise ValueError("整组导出超过 640 MiB，请切换到逐张导出")
-            ext = "png" if fmt == "png" else "tif"
             stream = io.BytesIO()
             with zipfile.ZipFile(stream, "w") as archive:
                 for i, (proc, opts) in enumerate(zip(result.calibrated, settings), 1):
+                    ext = output_extension(fmt, proc.input.cutout_format)
                     name = f"{i:02d}_{opts.when[:10] or 'moon'}_{opts.palette}_{fmt}.{ext}"
                     if opts.invert != "none" or opts.order != "RGB":
                         name = name.replace(f"_{fmt}.", f"_{opts.order}_{opts.invert}_{fmt}.")
-                    archive.writestr(name, encode(proc.render(opts), fmt))
+                    archive.writestr(name, proc.export(opts, fmt))
             return stream.getvalue()
         if route == "/joint/report":
             if result.diagnostics.get("independent"):
@@ -435,7 +478,18 @@ class Workspace:
         self.post_only = None
 
     def run(
-        self, route, token, cfg, payload, fmt, side="top", *, studio=False, ref_size=0, bypass=False
+        self,
+        route,
+        token,
+        cfg,
+        payload,
+        fmt,
+        side="top",
+        *,
+        studio=False,
+        ref_size=0,
+        bypass=False,
+        scope="merged",
     ):
         if route == "/validate-calibration":
             if len(payload) > 65536:
@@ -443,6 +497,9 @@ class Workspace:
             return json.dumps(asdict(Calibration.parse(json.loads(payload)))).encode()
         if route == "/inspect":
             return inspect_image(payload)
+        if route == "/capture":
+            capture = read_capture(payload)
+            return json.dumps(capture.web() if capture else None).encode()
         proc = self.current
         opening = route in ("/open", "/demo")
         if not opening and (proc is None or token != self.token):
@@ -485,7 +542,7 @@ class Workspace:
         elif route == "/edge":
             return edge_preview(proc, cfg, side, self.cache)
         elif route == "/export":
-            return encode(proc.render(cfg), fmt)
+            return discs.export(proc, cfg, fmt, scope)
         elif route != "/preview":
             raise ValueError("无效操作")
         replace_source = opening or route in ("/reference", "/standard")
@@ -537,7 +594,11 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return self.send_error(403)
         try:
-            cfg = Settings(**json.loads(self.headers["X-Settings"]))
+            options = json.loads(self.headers["X-Settings"])
+            if not isinstance(options, dict):
+                raise ValueError("设置格式错误")
+            disc_settings = options.pop("disc_settings", None)
+            cfg = Settings(**options)
             length = int(self.headers.get("Content-Length", 0))
             route = urlsplit(self.path)
             fmt = parse_qs(route.query).get("fmt", ["tiff"])[0]
@@ -553,6 +614,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.rfile.read(length),
                         parse_qs(route.query),
                         self.headers.get("X-Observations", "[]"),
+                        disc_settings,
                     )
                 else:
                     data = ws.run(
@@ -565,6 +627,7 @@ class Handler(BaseHTTPRequestHandler):
                         studio=ws is self.server.studio,
                         bypass=parse_qs(route.query).get("bypass") == ["1"],
                         ref_size=int(parse_qs(route.query).get("ref_size", ["0"])[0]),
+                        scope=parse_qs(route.query).get("scope", ["merged"])[0],
                     )
             self.reply(
                 data,

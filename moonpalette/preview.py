@@ -5,6 +5,7 @@ from dataclasses import replace
 import cv2
 import numpy as np
 
+from . import discs as disc_layers
 from . import limb_geometry, orientation
 from .core import ColorLayers, develop, develop_base, finish
 from .crops import Disc
@@ -17,6 +18,11 @@ def display(rgb):
     return np.rint(255 * srgb(rgb)).astype("uint8")
 
 
+def display_variant(proc, cfg, active, transform):
+    """Show a candidate look on the active disc alongside all saved edits."""
+    return display(orientation.apply(disc_layers.preview(proc, cfg, active), transform))
+
+
 class PreviewCache:
     """Keep calibrated planes for just the active photo, even in a large batch."""
 
@@ -26,7 +32,7 @@ class PreviewCache:
 
     @staticmethod
     def key_for(cfg):
-        return (cfg.sigma, cfg.auto_sigma, cfg.strength, cfg.defringe, cfg.limb_mode)
+        return (cfg.sigma, cfg.auto_sigma, cfg.strength, cfg.defringe, cfg.limb_mode, cfg.moon_only)
 
     def layers(self, proc, cfg, *, small=False):
         proc.prepare(cfg)
@@ -71,13 +77,15 @@ def film_preview(proc, cfg, cache):
     _, _, layers, raw = proc._film
     transform = proc.transform(cfg)
     before = orientation.apply(raw, transform)
-    after = orientation.apply(develop(layers, frame, cfg), transform)
+    after = orientation.apply(
+        disc_layers.preview(proc, cfg, develop(layers, frame, cfg)), transform
+    )
     return before, after
 
 
 def graded_preview(proc, cfg, cache=None):
     # Per-observation cache. Changing a grade must not refit or repeat alignment.
-    base = replace(orientation.original(cfg), grade=Grade())
+    base = replace(orientation.original(cfg), grade=Grade(), moon_edits=())
     if base.invert == "negative_black":
         base = replace(base, invert="negative")
     last = getattr(proc, "_studio_base", None)
@@ -110,6 +118,7 @@ def appearance(original, cfg):
         limb_mode=cfg.limb_mode,
         grade=cfg.grade,
         stretch=cfg.stretch,
+        moon_only=cfg.moon_only,
     )
 
 
@@ -220,7 +229,7 @@ def process_batch(jobs, configs, algorithm, reference=None):
     discs = []
     if any(crop is not None and not cfg.calibration for cfg, crop in plans):
         for i, cfg in enumerate(settings):
-            if cfg.mode == "full":
+            if cfg.mode == "full" and cfg.moon_index <= 0:
                 disc = Disc.from_job(i, result.calibrated[i])
                 if disc is not None:
                     discs.append(disc)
@@ -236,6 +245,7 @@ def _combine_discs(result, algorithm, reference=None):
         i
         for i, (job, cfg) in enumerate(zip(jobs, settings))
         if cfg.mode == "full"
+        and cfg.moon_index <= 0
         and cfg.spatial
         and job.model["geodetic"]
         and job.model["method"] == "lroc"
