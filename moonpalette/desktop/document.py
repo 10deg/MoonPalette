@@ -14,7 +14,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from .. import discs, orientation
+from .. import discs, orientation, reports
 from ..assets import asset
 from ..core import Processor, Settings, develop
 from ..files import load, output_extension
@@ -33,7 +33,7 @@ from ..preview import (
 from ..seestar import read_capture
 
 PALETTES = dict(
-    neutral="原色",
+    neutral="标准色",
     pearl="低饱和",
     copper="暖色增强",
     ocean="冷色增强",
@@ -41,6 +41,7 @@ PALETTES = dict(
     jade="青橙",
     iris="紫金",
     amber="琥珀",
+    classic="经典彩月",
 )
 NEGATIVES = dict(none="不反相", chroma="色度反相", negative="全图负片", negative_black="黑底负片")
 MIXERS = {
@@ -149,6 +150,7 @@ class Photo:
     capture_source: str = ""
     moon_index: int = -1
     mono_checked: tuple = ()
+    mask: Optional[reports.SavedMask] = None
 
     @classmethod
     def open(cls, path):
@@ -249,6 +251,16 @@ class Scene:
             appearance={k: getattr(cfg, k) for k in keys},
             grade=asdict(cfg.grade),
         )
+
+    def report_editor(self, i):
+        photo = self.photos[i]
+        # The effective settings already include all enabled, visible edits.
+        return {
+            str(key[1] if key else 0): reports.editor_state(cfg, on)
+            for key, (cfg, on) in self.bank().items()
+            if (key is None or key[0] == photo.path)
+            and (not on or bool(key) != (photo.moon_index > 0))
+        }
 
     def restore(self, path):
         grade, values = Grade.read_preset(path)
@@ -389,7 +401,10 @@ class Engine:
                     raise ImportChoice(i, photo.path, stamp, image, image.multiple.count)
         self.pending = {}
         ref = images[reference][1] if reference else None
-        jobs = [Processor(images[path][1], ref) for path in paths]
+        jobs = [
+            Processor(p.mask.attach(images[p.path][1]) if p.mask else images[p.path][1], ref)
+            for p in scene.photos
+        ]
         result = process_batch(
             jobs,
             opts,
@@ -405,6 +420,60 @@ class Engine:
     def current(self, scene, i):
         result = self.fit(scene)
         return result.calibrated[i], scene.options(result.settings[i], i)
+
+    def restore_report(self, scene, index, path):
+        if not scene.photos:
+            raise ValueError("请先打开处理报告对应的原片")
+        self.fit(scene)
+        images = [self.decoded[p.path][1] for p in scene.photos]
+        ref = self.decoded[scene.reference][1] if scene.reference in self.decoded else None
+        session = reports.read(path, images, ref)
+        if session.algorithm not in ALGORITHMS:
+            raise ValueError("当前版本不支持该联合校色方案")
+        rows = session.records
+        shared = next((row for row in rows if row.cfg.moon_index <= 0), rows[0])
+        base = shared.cfg
+        common, enabled = shared.states.get(0, (POST if base.mode == "post" else DEFAULT, True))
+        # Automatically matched crops inherit their original parent during fitting.
+        calibration = session.calibration
+        cfg = replace(
+            base,
+            mode="post" if base.mode == "post" else "partial" if calibration else "full",
+            calibration=calibration,
+            moon_index=-1,
+            moon_edits=(),
+            moon_only=any(r.cfg.moon_only and r.cfg.moon_index < 0 for r in rows),
+            when="",
+            **discs.controls(common),
+        )
+        photos, saved = [], []
+        for photo, row in zip(scene.photos, rows):
+            c = row.cfg
+            photos.append(
+                replace(
+                    photo,
+                    when=c.when,
+                    lat=c.lat,
+                    lon=c.lon,
+                    elevation=c.elevation,
+                    capture_source="处理报告",
+                    moon_index=c.moon_index,
+                    mask=row.mask,
+                )
+            )
+            for number, (look, on) in row.states.items():
+                if number:
+                    saved.append(((photo.path, number), (replace(cfg, **discs.controls(look)), on)))
+        restored = Scene(
+            tuple(photos),
+            cfg,
+            enabled,
+            session.algorithm,
+            scene.reference if rows[0].reference else None,
+            session.pin,
+            saved=tuple(saved),
+        ).focus(index)
+        return restored, session.message
 
     def render(self, scene, i, fast=False, film=True):
         result = self.fit(scene)
@@ -431,7 +500,7 @@ class Engine:
         return Frame(
             display(before),
             pixels,
-            proc.report(cfg),
+            proc.report(cfg, portable=False),
             tuple(s.mode for s in result.settings),
             result.diagnostics,
             small,
@@ -484,15 +553,16 @@ class Engine:
             views.append(data["on"])
         return data, views
 
-    def export(self, scene, i, dest, kind):
+    def export(self, scene, i, dest, kind, *, bits=None):
         scene.check_destination(dest)
         result = self.fit(scene)
         settings = [scene.options(s, j) for j, s in enumerate(result.settings)]
 
         def batch_report():
             doc = replace(result, settings=settings).report()
-            for row, photo in zip(doc["observations"], scene.photos):
+            for j, (row, photo) in enumerate(zip(doc["observations"], scene.photos)):
                 row["source"] = photo.name
+                row["output"].update(source=photo.name, editor=scene.report_editor(j))
             return doc
 
         def output(path):
@@ -510,7 +580,12 @@ class Engine:
                     path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=2
                 ) as z:
                     discs.write_separate(
-                        z, result.calibrated[i], settings[i], kind[9:], scene.photos[i].path.stem
+                        z,
+                        result.calibrated[i],
+                        settings[i],
+                        kind[9:],
+                        scene.photos[i].path.stem,
+                        bits=bits,
                     )
             elif kind.startswith("zip-"):
                 fmt = kind[4:]
@@ -522,9 +597,16 @@ class Engine:
                     ):
                         ext = "." + output_extension(fmt, proc.input.cutout_format)
                         name = f"{j + 1:02d}_{photo.path.stem}_palette"
-                        z.writestr(name + ext, proc.export(opt, fmt))
+                        z.writestr(name + ext, proc.export(opt, fmt, bits=bits))
                         z.writestr(
-                            name + ".json", json_bytes(dict(proc.report(opt), source=photo.name))
+                            name + ".json",
+                            json_bytes(
+                                dict(
+                                    proc.report(opt),
+                                    source=photo.name,
+                                    editor=scene.report_editor(j),
+                                )
+                            ),
                         )
                     if len(result.sites):
                         z.writestr("consensus.csv", result.site_csv())
@@ -537,6 +619,7 @@ class Engine:
                         settings[i],
                         kind.removeprefix("current-"),
                         "current" if current else "merged",
+                        bits=bits,
                     )
                 )
 

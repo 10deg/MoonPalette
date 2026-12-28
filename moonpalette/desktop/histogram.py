@@ -66,7 +66,7 @@ class Histogram(W.QWidget):
         self.drag = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setAccessibleName("效果预览 RGB 直方图，忽略近黑天空")
+        self.setAccessibleName("预览图 RGB 直方图，忽略近黑天空")
         self.channels = []
         for letter, name, color in zip("RGB", ("红", "绿", "蓝"), RGB):
             b = button(letter, tip=name + "色通道", kind="small", check=True, fn=self.update)
@@ -161,7 +161,7 @@ class Histogram(W.QWidget):
             elif e.pos().y() >= self.height() - 26:
                 W.QToolTip.showText(
                     e.globalPos(),
-                    "当前效果预览各通道的像素数，忽略近黑天空。左右键微调，Esc 取消取样。",
+                    "当前预览图各通道的像素数，忽略近黑天空。左右键微调，Esc 取消取样。",
                     self,
                 )
             return True

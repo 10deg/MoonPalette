@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 import cv2
 import numpy as np
 
-from . import discs
+from . import discs, reports
 from .analysis import framing, preview
 from .assets import asset, check_desktop_assets
 from .core import (
@@ -83,7 +83,7 @@ def url(image):
 def view(proc, cfg, initial, cache=None, studio=False):
     before, out, valid = graded_preview(proc, cfg, cache)
     rgb = display(out)
-    result = dict(after=url(rgb), report=proc.report(cfg))
+    result = dict(after=url(rgb), report=proc.report(cfg, portable=False))
     if cfg.moon_index > 0:
         result["disc_map"] = url(proc.disc_labels(cfg))
     if not studio:
@@ -206,7 +206,7 @@ def studio_view(result, settings, token, cache=None, active=0, film=False):
     if not 0 <= active < len(settings):
         raise ValueError("无效图像序号")
     for i, (proc, cfg) in enumerate(zip(result.calibrated, settings)):
-        doc = proc.report(cfg)
+        doc = proc.report(cfg, portable=False)
         if doc.get("source_match"):
             # Do not resend the embedded full-disc thumbnail on every slider change.
             doc["settings"]["calibration"] = None
@@ -292,7 +292,12 @@ class JointWorkspace:
                 stop = start + row["size"]
                 if stop > len(payload):
                     raise ValueError("图像传输不完整")
-                jobs.append(Processor.from_files(payload[start:stop]))
+                job = Processor.from_files(payload[start:stop])
+                if self.result and token == self.token and len(jobs) < len(self.result.calibrated):
+                    saved = self.result.calibrated[len(jobs)].input.saved_mask
+                    if saved and saved.fingerprint == job.input.fingerprint:
+                        job = Processor(saved.attach(job.input))
+                jobs.append(job)
                 configs.append(
                     replace(
                         cfg,
@@ -323,6 +328,34 @@ class JointWorkspace:
             self.token = secrets.token_hex(16)
         elif self.result is None or self.token != token:
             raise ValueError("联合工作区已更新，请重新计算")
+        elif route == "/joint/restore":
+            images = [p.input for p in self.result.calibrated]
+            session = reports.read(payload, images)
+            jobs = [Processor(row.image(image)) for row, image in zip(session.records, images)]
+            configs = [
+                replace(row.cfg, calibration=session.calibration, mode="partial")
+                if row.cfg.mode == "partial"
+                else row.cfg
+                for row in session.records
+            ]
+            result = studio_batch(jobs, configs, session.algorithm, session.pin)
+            new_token = secrets.token_hex(16)
+            data = json.loads(
+                studio_view(
+                    result,
+                    result.settings,
+                    new_token,
+                    self.cache,
+                    int(query.get("index", ["0"])[0]),
+                    film=True,
+                )
+            )
+            data["restored"] = session.web()
+            response = json.dumps(data, allow_nan=False).encode()
+            self.token, self.result, self.post_only = new_token, result, None
+            self.requested = (configs[0].mode == "post", session.calibration)
+            self.batch = (configs, session.algorithm)
+            return response
         elif route == "/joint/reference":
             if "studio" not in query or self.requested[0] or cfg.mode == "post":
                 raise ValueError("仅联合校色可选参考图")
@@ -382,6 +415,7 @@ class JointWorkspace:
                     raise ValueError("无效月盘调整参数")
                 settings[j] = replace(opt, **look)
         fmt = query.get("fmt", ["tiff"])[0]
+        bits = int(query["bits"][0]) if "bits" in query else None
         if route in (
             "/joint/export",
             "/joint/edge",
@@ -406,7 +440,7 @@ class JointWorkspace:
             if route == "/joint/mixers":
                 return mixer_cards(result.calibrated[i], settings[i], payload, self.cache)
             return discs.export(
-                result.calibrated[i], settings[i], fmt, query.get("scope", ["merged"])[0]
+                result.calibrated[i], settings[i], fmt, query.get("scope", ["merged"])[0], bits=bits
             )
         if route == "/joint/archive":
             # Keep archive names independent of user-provided paths.
@@ -426,7 +460,7 @@ class JointWorkspace:
                     name = f"{i:02d}_{opts.when[:10] or 'moon'}_{opts.palette}_{fmt}.{ext}"
                     if opts.invert != "none" or opts.order != "RGB":
                         name = name.replace(f"_{fmt}.", f"_{opts.order}_{opts.invert}_{fmt}.")
-                    archive.writestr(name, proc.export(opts, fmt))
+                    archive.writestr(name, proc.export(opts, fmt, bits=bits))
             return stream.getvalue()
         if route == "/joint/report":
             if result.diagnostics.get("independent"):
@@ -490,6 +524,7 @@ class Workspace:
         ref_size=0,
         bypass=False,
         scope="merged",
+        bits=None,
     ):
         if route == "/validate-calibration":
             if len(payload) > 65536:
@@ -522,9 +557,30 @@ class Workspace:
                 ref = load(payload[-ref_size:])
                 payload = payload[:-ref_size]
             raw = load(asset("demo.png")) if route == "/demo" else load(payload)
+            if studio and proc and token == self.token and proc.input.saved_mask:
+                saved = proc.input.saved_mask
+                if saved.fingerprint == raw.fingerprint:
+                    raw = saved.attach(raw)
             proc = Processor(raw, ref)
             if studio and route == "/open":
                 cfg = proc.prepare_auto(cfg)
+        elif route == "/report":
+            return json.dumps(proc.report(cfg), ensure_ascii=False, allow_nan=False).encode()
+        elif route == "/restore":
+            proc = self.current
+            session = reports.read(payload, [proc.input], proc.ref_input)
+            row = session.records[0]
+            cfg = row.cfg
+            if not studio and cfg.mode == "partial":
+                raise ValueError("请在主工作区恢复局部月面报告")
+            proc = Processor(row.image(proc.input), proc.ref_input if row.reference else None)
+            data = view(proc, cfg, True, self.cache, studio)
+            new_token = secrets.token_hex(16)
+            response = json.dumps(
+                dict(data, token=new_token, restored=session.web()), allow_nan=False
+            ).encode()
+            self.current, self.fitted, self.token, self.post_only = proc, cfg, new_token, None
+            return response
         elif route == "/calibration":
             return json.dumps(asdict(proc.calibration(cfg))).encode()
         elif route == "/reference":
@@ -542,7 +598,7 @@ class Workspace:
         elif route == "/edge":
             return edge_preview(proc, cfg, side, self.cache)
         elif route == "/export":
-            return discs.export(proc, cfg, fmt, scope)
+            return discs.export(proc, cfg, fmt, scope, bits=bits)
         elif route != "/preview":
             raise ValueError("无效操作")
         replace_source = opening or route in ("/reference", "/standard")
@@ -601,7 +657,10 @@ class Handler(BaseHTTPRequestHandler):
             cfg = Settings(**options)
             length = int(self.headers.get("Content-Length", 0))
             route = urlsplit(self.path)
-            fmt = parse_qs(route.query).get("fmt", ["tiff"])[0]
+            if route.path in ("/restore", "/joint/restore") and length > reports.LIMIT:
+                raise ValueError("处理报告超过 64 MiB，请检查文件")
+            query = parse_qs(route.query)
+            fmt = query.get("fmt", ["tiff"])[0]
             if not 0 <= length <= 640 * 1024 * 1024:
                 raise ValueError("文件超过 640 MiB")
             ws = self.server.studio if "studio" in parse_qs(route.query) else self.server.workspace
@@ -627,7 +686,8 @@ class Handler(BaseHTTPRequestHandler):
                         studio=ws is self.server.studio,
                         bypass=parse_qs(route.query).get("bypass") == ["1"],
                         ref_size=int(parse_qs(route.query).get("ref_size", ["0"])[0]),
-                        scope=parse_qs(route.query).get("scope", ["merged"])[0],
+                        scope=query.get("scope", ["merged"])[0],
+                        bits=int(query["bits"][0]) if "bits" in query else None,
                     )
             self.reply(
                 data,

@@ -14,6 +14,8 @@
   <div class="brand"><a href="https://github.com/10deg/MoonPalette" target="_blank" rel="noopener noreferrer" title="打开 MoonPalette 的 GitHub 主页"><img src="/moonpalette.svg" alt="MoonPalette GitHub 主页"></a>MoonPalette ©10deg</div>
   <div class="sep"></div>
   <button id="open" class="outline"><i data-icon="folder"></i>导入图像</button>
+  <button id="loadReport" class="outline" title="从处理报告恢复原片的调整和蒙版">导入报告</button>
+  <input id="reportFile" type="file" accept=".json" hidden>
   <a class="joint-link" href="/" target="_blank" rel="noopener">返回彩月工作区 ↗</a>
   <input id="file" type="file" accept=".jpg,.jpeg,.png,.tif,.tiff" hidden>
   <div class="spacer"></div>
@@ -26,12 +28,14 @@
       <option value="separate">逐盘导出透明图 / 蒙版 · ZIP</option>
       <option value="current">仅当前月盘</option>
     </select>
+    <label>导出位深 <select id="exportBits" aria-label="导出位深"><option value="16">16 位</option><option value="8">8 位</option></select></label>
     <button data-fmt="tiff">TIFF 成片 <small>sRGB</small></button>
     <button data-fmt="linear">TIFF 后期 <small>线性 RGB</small></button>
     <button data-fmt="png">PNG 分享 <small>sRGB</small></button>
-    <button data-fmt="mask">月面蒙版 <small>16 位 PNG</small></button>
+    <button data-fmt="jpg">JPG 成片 <small>固定 8 位</small></button>
+    <button data-fmt="mask">月面蒙版 <small>PNG</small></button>
     <button data-fmt="cutout">处理后月亮 <small>透明底</small></button>
-    <button data-fmt="original">原片月亮 <small>透明底</small></button>
+    <button data-fmt="original">原片月亮 <small>原位深 · 透明底</small></button>
     <button data-fmt="json">处理报告 <small>JSON</small></button>
   </div>
 </header>
@@ -72,8 +76,8 @@
   <aside>
     <div class="panelhead"><h2><i data-icon="sliders"></i>校色参数</h2><button id="reset"><i data-icon="reset"></i>重置参数</button></div>
     <div class="section quick">
-      <h3>基础彩月 <span>16 位输出</span></h3>
-      <label>配色方案<select id="palette"><option value="neutral">原色</option><option value="pearl">低饱和</option><option value="copper">暖色增强</option><option value="ocean">冷色增强</option><option value="mineral">冷暖对比</option><option value="jade">青橙</option><option value="iris">紫金</option><option value="amber">琥珀</option></select></label>
+      <h3>基础彩月 <span>8 / 16 位输出</span></h3>
+      <label>配色方案<select id="palette"><option value="neutral">标准色</option><option value="pearl">低饱和</option><option value="copper">暖色增强</option><option value="ocean">冷色增强</option><option value="mineral">冷暖对比</option><option value="jade">青橙</option><option value="iris">紫金</option><option value="amber">琥珀</option><option value="classic">经典彩月</option></select></label>
       <label>仅处理月亮<input type="checkbox" role="switch" id="moon_only"></label>
       <small id="sourceStatus" hidden></small>
       <label>月缘色边修复<input type="checkbox" role="switch" id="defringe" checked></label>

@@ -17,7 +17,6 @@ ACCENT = "#9ec6ff"
 MUTED = "#a2adbd"
 TEXT = "#e1e6ee"
 RGB = ("#ff827e", "#69dab0", "#7bb6ff")
-LOGO_BG = "#0A0D14"
 CSS = """
 QWidget { color: #e1e6ee; font-size:13px; outline:0; }
 QMainWindow, QDialog, QMenu, QWidget#pane, QWidget#floating {background:#17191d}
@@ -118,25 +117,11 @@ def theme(app):
 
 
 def app_icon():
-    """Keep the original transparent artwork on a rounded tile at every UI scale."""
+    """C1 includes the rounded night sky and transparent corners."""
     art = G.QPixmap(str(HERE / "logo.png"))
     result = G.QIcon()
     for size in (16, 24, 29, 32, 48, 58, 64, 128, 256, 512, 1024):
-        tile = G.QPixmap(size, size)
-        tile.fill(Qt.transparent)
-        p = G.QPainter(tile)
-        p.setRenderHint(G.QPainter.Antialiasing)
-        p.setPen(Qt.NoPen)
-        p.setBrush(G.QColor(LOGO_BG))
-        p.drawRoundedRect(C.QRectF(0, 0, size, size), size * 0.225, size * 0.225)
-        extent = size - 2 * max(1, round(size * 0.065))
-        p.drawPixmap(
-            (size - extent) // 2,
-            (size - extent) // 2,
-            art.scaled(extent, extent, Qt.KeepAspectRatio, Qt.SmoothTransformation),
-        )
-        p.end()
-        result.addPixmap(tile)
+        result.addPixmap(art.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation))
     return result
 
 

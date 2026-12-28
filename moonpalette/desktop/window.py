@@ -659,6 +659,12 @@ class Window(W.QMainWindow):
         self.open_files([DEMO])
 
     def open_files(self, files, append=False):
+        if any(Path(f).suffix.lower() == ".json" for f in files):
+            if len(files) == 1:
+                self.import_report(files[0])
+            else:
+                self.viewer.say("请先打开原片，再单独拖入一份处理报告 JSON", True)
+            return
         photos = list(self.scene.photos if append else [])
         first_new = len(photos)
         paths = {p.path for p in photos}
@@ -878,6 +884,7 @@ class Window(W.QMainWindow):
         m.addAction("试用示例文件", self.sample)
         if self.scene.photos:
             m.addSeparator()
+            m.addAction("导入处理报告 JSON…", self.load_report)
             m.addAction("照片与处理信息", lambda: self.photo_info())
             m.addAction("观测信息设置", self.observations)
             if not self.scene.post:
@@ -938,10 +945,42 @@ class Window(W.QMainWindow):
         m = W.QMenu(self)
         m.addAction("保存后期预设…", self.save_preset)
         m.addAction("载入后期预设…", self.load_preset)
+        m.addAction("导入处理报告 JSON…", self.load_report)
         m.addSeparator()
         m.addAction("存为我的配色…", self.save_look)
         m.addAction("管理我的配色…", lambda: dialogs.manage_looks(self))
         m.exec(self.inspector.preset.mapToGlobal(C.QPoint(0, 31)))
+
+    def load_report(self):
+        path, _ = W.QFileDialog.getOpenFileName(self, "导入处理报告", "", "处理报告 (*.json)")
+        if path:
+            self.import_report(path)
+
+    def import_report(self, path):
+        if not self.current_frame():
+            self.viewer.say("请先打开对应的原片，等预览完成后再导入处理报告", True)
+            return
+        scene, i, engine = self.scene, self.index, self.engine
+
+        def apply(result):
+            if self.scene != scene or self.index != i:
+                self.viewer.say("工作区已更改，未应用报告")
+                return
+            target, message = result
+            self.views.clear()
+            self.modify(
+                photos=target.photos,
+                cfg=target.cfg,
+                enabled=target.enabled,
+                saved=target.saved,
+                target=target.target,
+                algorithm=target.algorithm,
+                pin=target.pin,
+                reference=target.reference,
+            )
+            self.viewer.say(message, duration=7000)
+
+        self.submit("restore", lambda: engine.restore_report(scene, i, path), apply)
 
     def save_preset(self):
         path, _ = W.QFileDialog.getSaveFileName(
@@ -990,12 +1029,12 @@ class Window(W.QMainWindow):
         if self.current_frame() and "export" not in self.callbacks:
             dialogs.export_dialog(self)
 
-    def export(self, kind):
+    def export(self, kind, *, bits=None):
         fmt = kind.removeprefix("current-")
         ext = {"report": "json", "calibration": "json", "csv": "csv", "png": "png"}.get(
             fmt, "zip" if kind.startswith(("zip-", "separate-")) else "tif"
         )
-        if fmt in ("mask", "cutout", "original"):
+        if fmt in ("mask", "cutout", "original", "jpg", "jpeg"):
             ext = output_extension(fmt, self.frame.report["cutout_format"])
         name = self.scene.photos[self.index].path.stem
         number = self.scene.photos[self.index].moon_index
@@ -1030,7 +1069,7 @@ class Window(W.QMainWindow):
         engine = self.engine
         self.submit(
             "export",
-            lambda: engine.export(s, i, path, kind),
+            lambda: engine.export(s, i, path, kind, bits=bits),
             finish,
             lambda reason: finish(reason, True),
         )

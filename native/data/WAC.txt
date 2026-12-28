@@ -1,0 +1,10 @@
+Relative chroma derived from LROC WAC Hapke normalized mosaics, v1.2.
+643, 566 and 415 nm. NASA / GSFC / Arizona State University.
+https://data.lroc.im-ldi.com/lroc/view_rdr/WAC_HAPKE
+PDS LROLRC_2001 DATA/MDR/WAC_HAPKE, E350[N,S][0450,3150].
+Not an absolute reflectance or mineral abundance measurement.
+
+Registration maps (lroc.dat, phase.dat and crescent.dat) use NASA
+CGI Moon Kit / LROC and, for shading, LOLA elevation data.
+NASA's Scientific Visualization Studio / Ernie Wright.
+https://svs.gsfc.nasa.gov/4720/

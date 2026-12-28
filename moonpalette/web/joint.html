@@ -14,7 +14,7 @@
 <div id="rows"></div>
 <template id="entry"><div class="entry"><b></b><label>当地拍摄时间<input type="datetime-local" step="1"></label><label>UTC 偏移<input value="+08:00" pattern="[+\-][0-9]{2}:[0-9]{2}"></label><label>纬度 °N<input type="number" step="any" min="-90" max="90" value="31.23" required></label><label>经度 °E<input type="number" step="any" min="-180" max="180" value="121.47" required></label><button title="移除观测图" aria-label="移除观测图">×</button></div></template>
 <p>默认地点为上海，时区为 UTC+8。不同地点请逐张修改。</p>
-<div class="bar grade"><label>配色方案<select id="palette"><option value="neutral">原色</option><option value="pearl">低饱和</option><option value="copper">暖色增强</option><option value="ocean">冷色增强</option><option value="mineral">冷暖对比</option><option value="jade">青橙</option><option value="iris">紫金</option><option value="amber">琥珀</option></select></label>
+<div class="bar grade"><label>配色方案<select id="palette"><option value="neutral">标准色</option><option value="pearl">低饱和</option><option value="copper">暖色增强</option><option value="ocean">冷色增强</option><option value="mineral">冷暖对比</option><option value="jade">青橙</option><option value="iris">紫金</option><option value="amber">琥珀</option><option value="classic">经典彩月</option></select></label>
 <label>饱和度增益<select id="gain"><option value="1">1×</option><option value="3">3×</option><option value="5">5×</option><option value="6" selected>6×</option><option value="8">8×</option></select></label>
 <label class="stretch"><input id="stretch" type="checkbox" role="switch" checked>自动拉伸明度</label>
 </div>
@@ -29,7 +29,7 @@
 <details id="weights" hidden><summary>地貌与光照各项的实际权重</summary>
 <p>100% 表示保留该项的全部拟合系数。0% 表示停用该项。此处只调整地貌模型内部贡献，显示饱和度保持不变。</p>
 <div id="terms"></div></details>
-<div class="bar"><label>导出格式<select id="format"><option value="tiff">16 位 sRGB TIFF</option><option value="linear">16 位线性 TIFF</option></select></label><small>导出使用实际生效的模型，切换预览不影响导出。</small></div>
+<div class="bar"><label>导出格式<select id="format"><option value="tiff">sRGB TIFF</option><option value="linear">线性 TIFF</option><option value="png">PNG</option><option value="jpg">JPG</option></select></label><label>位深<select id="exportBits" aria-label="导出位深"><option value="16">16 位</option><option value="8">8 位</option></select></label><small>导出使用实际生效的模型，切换预览不影响导出。</small></div>
 <div id="photos"></div>
 <div class="bar"><button id="csv">共同色度 CSV</button><button id="json">校准报告 JSON</button></div>
 <details class="technical"><summary>如何比较算法和解读 CSV</summary><p>配色和自动拉伸仅影响渲染。比较算法时可选原色，关闭拉伸。CSV 保存共同地理位置的相对色度估计与校准前后差异。各晚共有的系统误差仍可能保留。</p></details>

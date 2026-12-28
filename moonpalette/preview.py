@@ -205,7 +205,7 @@ def edge_sample(proc, cfg, side, cache=None):
         data[key] = display(rows[:, left : left + width].astype("f") / 65535)
         if not enabled and cache is not None:
             cache.edge = (proc.model, plain, data["rect"], data[key])
-    doc = proc.report(enabled_cfg)
+    doc = proc.report(enabled_cfg, portable=False)
     data["radius"] = doc["limb_width_px"]
     data["optics"] = doc["optics"]
     data["ridge_depth_px"] = doc["ridge_depth_px"]

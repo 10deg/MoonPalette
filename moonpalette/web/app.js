@@ -27,7 +27,8 @@ document.querySelectorAll('[data-icon]').forEach(el=>{
 const sliders=['strength','sigma','saturation'], settings=['moon_only','auto_sigma','defringe','limb_mode','order','invert','palette','stretch','encoding','ref_encoding','auto_align','remove_sky','use_anchor','ref_crop','protect','spatial','gradient',...sliders];
 const emptyPosition={when:'',ref_when:'',lat:31.23,lon:121.47,ref_lat:31.23,ref_lon:121.47};
 let position={...emptyPosition};
-const cfg=()=>({...position,...Object.fromEntries(settings.map(k=>[k,$(k).type==='checkbox'?$(k).checked:sliders.includes(k)?+$(k).value:$(k).value]))});
+let reportControls={}, pausedGrades={};
+const cfg=()=>({...reportControls,...position,...Object.fromEntries(settings.map(k=>[k,$(k).type==='checkbox'?$(k).checked:sliders.includes(k)?+$(k).value:$(k).value]))});
 const methods={post:'仅后期',lroc:'LROC 共同地貌',standard:'亮区统计标准化',landmarks:'共同地貌匹配',distribution:'整体分布匹配'};
 let token='',report=null,source='2026-11-24 · 实拍示例.png',reference='',demo=true;
 let view='split',split=.5,zoom=1,dx=0,dy=0,showMask=false,before,after,mask;
@@ -142,7 +143,7 @@ async function request(path,values,file){
 let pending=false,dirty=false,timer,locked=false;
 function lock(state){
   locked=state;
-  for(const el of document.querySelectorAll('aside button,aside input,aside select,#open,#demoBadge'))el.disabled=state;
+  for(const el of document.querySelectorAll('aside button,aside input,aside select,#open,#loadReport,#demoBadge'))el.disabled=state;
   const post=report?.settings.mode==='post';
   const multiple=!!report?.detected_moons;
   $('moon_only').disabled=state||multiple;
@@ -165,7 +166,7 @@ async function refresh(path='preview',file=null,target=null){
   if(change)lock(true);
   $('export').disabled=true;
   const indicator=setTimeout(()=>{$('busy').textContent='正在校色…';$('busy').hidden=false},240);
-  const values=cfg();
+  const values=opening?{...defaults}:cfg();
   if(!opening&&report){
     values.moon_index=target??report.settings.moon_index;
     values.mode=report.settings.mode;
@@ -196,10 +197,25 @@ async function refresh(path='preview',file=null,target=null){
       values[key+'when']=found?found.time+found.tz:'';
       for(const axis of ['lat','lon'])values[key+axis]=found?.[axis]??emptyPosition[key+axis];
     }
-    const data=await (await request(path,values,file)).json();
+    const data=await (await request(path,path==='restore'?{}:values,file)).json();
     const images=await Promise.all([image(data.after),data.before?image(data.before):before,data.mask?maskLayer(data.mask):mask]);
     discMap=data.disc_map?await image(data.disc_map):null;
     [after,before,mask]=images;token=data.token;report=data.report;
+    if(opening){reportControls={};pausedGrades={}}
+    if(path==='restore'){
+      const c=report.settings;
+      const {grade,orientation,rotation,flip_x,flip_y,elevation}=c;
+      reportControls={grade,orientation,rotation,flip_x,flip_y,elevation};
+      Object.assign(values,c);
+      const states=data.restored.editors[0];
+      pausedGrades={};
+      discEdits={initial:states[0]??{look:discLook({...defaults,grade:{}})}};
+      for(const [id,state] of Object.entries(states)){
+        if(!state.enabled){pausedGrades[id]=state.look.grade;state.look.grade={}}
+        discEdits[id]=state;
+      }
+      if(!report.reference_profile)reference='';
+    }else if(target!==null)reportControls.grade=report.settings.grade;
     picker.sync(report,discMap,true);
     if(change||target!==null)restore(values);
     updateValues();
@@ -230,7 +246,8 @@ async function refresh(path='preview',file=null,target=null){
     $('standard').classList.toggle('active',!reference);
     $('method').textContent=methods[report.method]+(report.pairs?' · '+report.pairs+(report.geodetic?' 个地理样本':' 对地貌点'):'');
     histogram(data.hist);draw();
-    if(change||!dirty)notify(report.warnings.join(' · '),report.warnings.length?8000:0);
+    if(path==='restore')notify(data.restored.message,8000);
+    else if(change||!dirty)notify(report.warnings.join(' · '),report.warnings.length?8000:0);
   }catch(err){
     if(report&&!dirty)restore(report.settings);
     notify(err.message,9000);
@@ -262,33 +279,54 @@ function choose(path){
   $('file').click();
 }
 $('open').onclick=()=>choose('open');
+$('loadReport').onclick=()=>{if(!report)return notify('请先导入原片');$('reportFile').value='';$('reportFile').click()};
+$('reportFile').onchange=e=>{if(e.target.files[0])refresh('restore',e.target.files[0])};
 $('standard').onclick=()=>{if(reference)refresh('standard')};
 $('reference').onclick=$('refopen').onclick=()=>choose('reference');
 $('demoBadge').onclick=()=>refresh('demo');
 window.ondragover=e=>{e.preventDefault();$('drop').hidden=false};
 window.ondragleave=e=>{if(!e.relatedTarget)$('drop').hidden=true};
-window.ondrop=e=>{e.preventDefault();$('drop').hidden=true;if(e.dataTransfer.files.length)refresh('open',e.dataTransfer.files[0])};
+window.ondrop=e=>{e.preventDefault();$('drop').hidden=true;const f=e.dataTransfer.files[0];if(f)refresh(/\.json$/i.test(f.name)?'restore':'open',f)};
+$('discExport').onchange=()=>{
+  $('menu').querySelector('[data-fmt=jpg]').disabled=$('discExport').value==='separate';
+};
 $('export').onclick=()=>{
   $('discExport').hidden=!(report?.settings.moon_index>0);
   $('discExport').value='merged';
+  $('discExport').onchange();
   $('menu').hidden=!$('menu').hidden;
 };
-document.addEventListener('click',e=>{if(!$('export').contains(e.target)&&!$('discExport').contains(e.target))$('menu').hidden=true});
+async function reportBlob(){
+  const doc=await (await request('report',report.settings)).json();
+  const active=Math.max(0,doc.settings.moon_index);
+  const bank={0:discEdits.initial,...discEdits,[active]:{look:discLook(doc.settings)}};
+  const editor={};
+  for(const [key,state] of Object.entries(bank)){
+    if(key==='initial'||!state)continue;
+    if(!pausedGrades[key]&&(+key>0)===(active>0))continue;
+    const look={...state.look};
+    if(pausedGrades[key])look.grade=pausedGrades[key];
+    editor[key]={look,enabled:!pausedGrades[key]};
+  }
+  return new Blob([JSON.stringify({...doc,source,reference,editor},null,2)],{type:'application/json'});
+}
+document.addEventListener('click',e=>{if(!$('export').contains(e.target)&&(!$('menu').contains(e.target)||e.target.closest('button[data-fmt]')))$('menu').hidden=true});
 document.addEventListener('keydown',e=>{if(e.key==='Escape')$('menu').hidden=true});
 $('menu').onclick=async e=>{
   const b=e.target.closest('button');
   if(!b||!report||pending||$('export').disabled)return;
   const fmt=b.dataset.fmt;
+  const depth=fmt==='original'?'':'&bits='+(fmt==='jpg'?'8':$('exportBits').value);
   const scope=fmt==='json'?'merged':$('discExport').value;
   lock(true);$('export').disabled=true;$('busy').hidden=false;$('busy').textContent='准备导出…';
   try{
-    const blob=fmt==='json'?new Blob([JSON.stringify({...report,source,reference},null,2)],{type:'application/json'}):
-      await (await request('export?fmt='+fmt+'&scope='+scope,report.settings)).blob();
+    const blob=fmt==='json'?await reportBlob():
+      await (await request('export?fmt='+fmt+'&scope='+scope+depth,report.settings)).blob();
     const link=document.createElement('a');
     const type=['original','cutout'].includes(fmt)?report.cutout_format:fmt;
-    const ext=scope==='separate'?'zip':type==='json'?'json':['png','mask'].includes(type)?'png':'tif';
+    const ext=scope==='separate'?'zip':['json','jpg'].includes(type)?type:['png','mask'].includes(type)?'png':'tif';
     const suffix=scope==='current'?'_moon'+report.settings.moon_index:scope==='separate'?'_separate':'';
-    link.href=URL.createObjectURL(blob);link.download=source.replace(/\.[^.]+$/,'')+'_palette'+suffix+(['json','png','tiff'].includes(fmt)?'':'_'+fmt)+'.'+ext;
+    link.href=URL.createObjectURL(blob);link.download=source.replace(/\.[^.]+$/,'')+'_palette'+suffix+(['json','png','tiff','jpg'].includes(fmt)?'':'_'+fmt)+'.'+ext;
     link.click();setTimeout(()=>URL.revokeObjectURL(link.href),60000);
   }catch(err){notify(err.message)}finally{lock(false);$('export').disabled=false;$('busy').hidden=true}
 };

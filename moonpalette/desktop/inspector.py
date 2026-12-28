@@ -227,7 +227,7 @@ class Inspector(W.QWidget):
     def create(self):
         h = self.host
         self.save_look = button("存为配色", "bookmark", fn=h.save_look, kind="small", sz=14)
-        effects = self.panel("effects", "效果预览", extra=self.save_look)
+        effects = self.panel("effects", "配色方案", extra=self.save_look)
         self.effect = button(
             "选择照片后预览",
             "logo",

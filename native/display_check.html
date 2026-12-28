@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';img-src data:;style-src 'unsafe-inline'">
+<title>MoonPalette · 月面拉伸对照</title>
+<style>
+*{box-sizing:border-box}body{margin:0 auto;padding:22px;max-width:1230px;background:#202329;color:#f5f6fa;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+h1{margin:2px 0;font-size:25px}header{color:#aacdff;font-size:13px}p{margin:6px 0 16px;color:#c3cedc}small{color:#c6cdd8;font-size:13px}
+input{position:absolute;opacity:0}label{cursor:pointer;border:1px solid #56606d;padding:5px 12px;display:inline-block;border-radius:7px;margin:0 4px 8px 0}
+input:checked+label{color:#142537;background:#b6d8ff;border-color:#b6d8ff}input:focus-visible+label{outline:2px solid white}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:10px 0}
+figure{margin:0;min-width:0}figcaption{font-weight:600;margin:0 0 8px}
+.crop{aspect-ratio:1;background:#000;overflow:hidden;position:relative;border-radius:6px}
+img{position:absolute;width:400%;top:50%;left:50%;transform:translate(-41.27604167%,-25.2688172%)}
+#whole:checked~.grid img{width:100%;transform:translate(-50%,-50%)}
+#side:checked~.grid img{transform:translate(-82.29%,-53.5%)}
+.alt,#extra:checked~.grid .card-65,#extra:checked~.grid .card-100{display:none}
+#extra:checked~.grid .alt{display:block}.card-0{order:1}.card-35{order:2}.card-35-16bit{order:3}.card-65{order:4}.card-100{order:5}
+.card-35 figcaption{color:#b1d5ff}#extra+label{float:right}
+.scale{display:grid;grid-template-columns:repeat(12,1fr);font:13px/2 ui-monospace,monospace;text-align:center;margin-top:18px}
+i{display:block;height:54px}.alt-tip{display:none}#extra:checked~.alt-tip{display:block}#extra:checked~.main-tip{display:none}
+@media(max-width:860px){.grid{grid-template-columns:repeat(2,1fr)}body{padding:12px}.scale{grid-template-columns:repeat(6,1fr)}#extra+label{float:none}}
+</style>
+<header>MOONPALETTE　 /　 SDR　 /　 02</header>
+<h1>上部亮坑 · 拉伸强度对照</h1>
+<p>先看原片中的坑壁和放射纹，再从左到右对照。默认四张均为 8 位 sRGB，使用同一张 768 像素示例。所有版本均关闭额外高光压缩。</p>
+<input type="radio" name="area" id="hot" checked><label for="hot">上部亮坑</label>
+<input type="radio" name="area" id="side"><label for="side">右侧亮区</label>
+<input type="radio" name="area" id="whole"><label for="whole">完整月面</label>
+<input type="checkbox" id="extra"><label for="extra">对比不拉伸与 8 / 16 位</label>
+<div class="grid">@@CARDS@@</div>
+<p class="main-tip">如果原片和 35% 的纹理清楚，原版发白，可先降低自动拉伸强度。若原片也发白，请看下方灰阶并换一个查看器对照。</p>
+<p class="alt-tip">前两张用于比较校色前后。后两张使用相同的 35% 拉伸，只改变 PNG 位深。正常情况下后两张应很相近。</p>
+<div class="scale">@@GREY@@</div>
+<p>色块从深灰排到白。留意 140、162、186、212 是否能分清。图注的中值来自固定的上部 192 × 192 区域，按线性亮度换算为 0–255 的 sRGB 灰度。</p>
+<small>所有图片都已内嵌。本页可离线打开，无需安装应用。</small></html>

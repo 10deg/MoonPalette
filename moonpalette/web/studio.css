@@ -817,12 +817,29 @@ dialog.exporting :is(h2, .actions) {
 #exportScope {
   margin: 0 0 8px;
 }
+#depthRow:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
+}
+#depthRow select {
+  width: 48%;
+}
 #formats {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(12, minmax(0, 1fr));
   gap: 5px;
 }
+#formats label:nth-child(-n+4) {
+  grid-column: span 3;
+}
+#formats label:has(:disabled) {
+  opacity: .48;
+  cursor: default;
+}
 #formats label {
+  grid-column: span 4;
   position: relative;
   display: grid;
   grid-template-columns: 1fr;

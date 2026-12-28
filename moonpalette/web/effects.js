@@ -90,7 +90,7 @@ function createEffects() {
     dialog.classList.add('looksDialog');
     const render = () => {
       details.replaceChildren();
-      if (!saved.length) note('在右栏调好颜色后，点效果预览标题旁的「存为配色」。');
+      if (!saved.length) note('在右栏调好颜色后，点配色方案标题旁的「存为配色」。');
       for (const entry of saved) {
         const row = document.createElement('div');
         row.className = 'lookRow';
@@ -198,7 +198,7 @@ function createEffects() {
     const enabled = $('gradeEnabled').checked;
     let mix = enabled ? $('mixPreset').value : 'identity';
     const draft = options();
-    const panel = visual('效果预览', () => {
+    const panel = visual('配色方案', () => {
       if ($('confirm').disabled) return false;
       if (enabled) post.applyColor(draft);
       else {

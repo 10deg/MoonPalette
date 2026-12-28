@@ -1,8 +1,14 @@
 'use strict';
 const $=id=>document.getElementById(id);
 let files=[],result=null,version=1,token='',busy=false;
+let preferredBits='16';
+$('exportBits').onchange=()=>{preferredBits=$('exportBits').value};
+$('format').onchange=controls;
 function controls(){
   for(const e of document.querySelectorAll('button,input,select'))e.disabled=busy;
+  const jpeg=$('format').value==='jpg';
+  $('exportBits').disabled=busy||jpeg;
+  $('exportBits').value=jpeg?'8':preferredBits;
   $('run').disabled=busy||files.length<2;
 }
 function message(text){$('status').textContent=text}
@@ -130,10 +136,11 @@ function draw(){
     name.textContent=file.name;name.title=file.name;
     info.textContent=[r.pose.origin==='ephemeris'?'星历配准':'地貌估计',r.size.join(' × '),r.input_profile.applied,...r.warnings].join(' · ');
     image.src=result.previews[i][version];image.alt=file.name;
-    button.textContent=(result.report.joint.accepted?'导出联合':'导出单图')+' TIFF';
+    button.textContent=(result.report.joint.accepted?'导出联合':'导出单图')+'成片';
     button.onclick=()=>task('正在渲染全尺寸图像…',async()=>{
-      const resp=await request('export?index='+i+'&fmt='+$('format').value);
-      save(await resp.blob(),(i+1)+'_'+file.name.replace(/\.[^.]+$/,'')+'_joint_'+$('palette').value+($('format').value==='linear'?'_linear':'')+'.tif');message('已导出 '+file.name)
+      const fmt=$('format').value, ext=['png','jpg'].includes(fmt)?fmt:'tif';
+      const resp=await request('export?index='+i+'&fmt='+fmt+'&bits='+$('exportBits').value);
+      save(await resp.blob(),(i+1)+'_'+file.name.replace(/\.[^.]+$/,'')+'_joint_'+$('palette').value+(fmt==='linear'?'_linear':'')+'.'+ext);message('已导出 '+file.name)
     });
     figure.append(name,info,image,button);$('photos').append(figure)
   });

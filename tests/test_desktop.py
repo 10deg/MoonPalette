@@ -488,7 +488,10 @@ def test_native_effect_states(desktop):
     gallery = Gallery(w)
     gallery.show()
     wait()
-    assert len(gallery.cards) == 8
+    assert w.inspector.panels["effects"].fold.text() == "配色方案"
+    assert gallery.windowTitle() == "配色方案"
+    assert len(gallery.cards) == 9
+    assert gallery.cards[-1].text() == "经典彩月"
     assert not gallery.steps.findChildren(Toggle)
     gallery.cards[1].click()
     assert gallery.draft.palette == "pearl" and w.scene.cfg.palette == "neutral"
@@ -661,6 +664,34 @@ def test_choose_disc_on_rotated_canvas_and_return_to_all(desktop, tmp_path):
     w.engine.export(w.scene, 0, archive, "separate-mask")
     with ZipFile(archive) as z:
         assert z.namelist() == [f"three_moon{i}.png" for i in (1, 2, 3)]
+    report = tmp_path / "恢复报告.json"
+    w.engine.export(w.scene, 0, report, "report")
+    w.select_moon(0)
+    wait()
+    w.change(rotation=0)
+    wait()
+    w.open_files([report])
+    wait()
+    assert w.scene.photos[0].moon_index == 2 and w.scene.cfg.rotation == 90
+    assert w.scene.cfg.grade.brightness == -18
+    assert w.scene.photos[0].mask is not None
+    np.testing.assert_array_equal(w.frame.after, second)
+    np.testing.assert_array_equal(w.frame.labels, ids)
+    w.undo()
+    wait()
+    assert w.scene.photos[0].moon_index == 0 and w.scene.photos[0].mask is None
+    w.redo()
+    wait()
+    w.select_moon(1)
+    wait()
+    assert w.scene.cfg.saturation == 2 and w.scene.cfg.grade.brightness == 22
+    np.testing.assert_array_equal(w.frame.after, second)
+    report.write_text("{}", encoding="utf-8")
+    previous = w.scene
+    w.import_report(report)
+    wait()
+    assert w.scene == previous
+    np.testing.assert_array_equal(w.frame.after, second)
 
 
 def test_mono_import_decisions(desktop, tmp_path):
@@ -697,3 +728,32 @@ def test_mono_import_decisions(desktop, tmp_path):
             assert w.scene.post == (button == "切换到仅后期")
             assert (w.frame.report["method"] == "post") == w.scene.post
     assert len(decisions) == 3
+
+
+def test_export_depth_selection(desktop, monkeypatch):
+    from PySide6.QtWidgets import QAbstractButton, QComboBox
+
+    from moonpalette.desktop import dialogs
+
+    _, w, wait = desktop
+    w.open_files([DEMO])
+    wait()
+    exports = []
+    monkeypatch.setattr(w, "export", lambda fmt, **kw: exports.append((fmt, kw)))
+
+    def choose(d):
+        boxes = {c.accessibleName(): c for c in d.findChildren(QComboBox)}
+        fmt, depth = boxes["图像格式"], boxes["导出位深"]
+        assert depth.currentData() == 16
+        fmt.choose("jpg")
+        assert depth.currentData() == 8 and not depth.isEnabled()
+        fmt.choose("png")
+        assert depth.currentData() == 16 and depth.isEnabled()
+        depth.choose(8)
+        fmt.choose("tiff")
+        assert depth.currentData() == 8
+        next(b for b in d.findChildren(QAbstractButton) if b.text() == "导出…").click()
+
+    monkeypatch.setattr(dialogs, "present", choose)
+    w.export_dialog()
+    assert exports == [("tiff", {"bits": 8})]

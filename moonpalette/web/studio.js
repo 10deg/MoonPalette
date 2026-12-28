@@ -104,7 +104,7 @@ let photos = [],
   invert = 'none',
   order = 'RGB';
 const paletteNames = {
-  neutral: '原色',
+  neutral: '标准色',
   pearl: '低饱和',
   copper: '暖色增强',
   ocean: '冷色增强',
@@ -112,6 +112,7 @@ const paletteNames = {
   jade: '青橙',
   iris: '紫金',
   amber: '琥珀',
+  classic: '经典彩月',
 };
 const inversions = {
   none: '不反相',
@@ -432,6 +433,7 @@ function discOptions() {
 }
 const options = () => ({
   ...appearance(),
+  ...(active()?.reportOptions ?? {}),
   ...discOptions(),
   ...(!multi() && active()?.moon_index >= 0 ? { moon_index: active().moon_index } : {}),
   ...(!multi() && active() ? geo(active()) : {}),
@@ -1762,6 +1764,10 @@ window.ondrop = (e) => {
   $('drop').hidden = true;
   const files = [...e.dataTransfer.files];
   if ($('modal').open || busy || updating || timer || !files.length) return;
+  if (files.some((f) => /\.json$/i.test(f.name))) {
+    if (files.length !== 1) return notify('请先打开原片，再单独拖入一份处理报告 JSON');
+    return importReport(files[0]);
+  }
   if (!active() || active().sample) return openFiles(files, false);
   modal('导入 ' + files.length + ' 张照片', '追加照片', () => openFiles(files, true));
   note('追加会保留当前 ' + photos.length + ' 张照片和调整。更换整组会清空当前编辑。');
@@ -1798,7 +1804,7 @@ function remember(key, frames) {
 function frameKey(cfg, chosen = index) {
   return JSON.stringify([token, chosen, cfg]);
 }
-async function render(first, revision, chosen = index, pin = null) {
+async function render(first, revision, chosen = index, pin = null, restored = null) {
   const cfg = options();
   const drag = !first && post.wheelDrag();
   if (!first && post.auditioning()) cfg.grade = post.value(true);
@@ -1828,7 +1834,7 @@ async function render(first, revision, chosen = index, pin = null) {
   }
   let frames = !first && framesCache.get(frameKey(cfg, chosen));
   if (!frames) {
-    const data = await (await request(path, cfg, body, rows)).json();
+    const data = restored ?? await (await request(path, cfg, body, rows)).json();
     if (!first && revision !== changed && !(drag && drag === post.wheelDrag())) return;
     frames = await Promise.all(
       (multi() ? data.photos : [data]).map(async (r) => ({
@@ -1845,6 +1851,7 @@ async function render(first, revision, chosen = index, pin = null) {
       if (drag && drag === post.wheelDrag() && chosen === index) paint(frames[chosen].after);
       return;
     }
+    if (restored) restoreEditors(data.restored, frames);
     if (postOnly() && frames.some((f) => f.report.method !== 'post'))
       throw Error('当前服务版本不支持免校色切换，请重新启动 MoonPalette。');
     if (first) framesCache.clear();
@@ -1868,6 +1875,84 @@ async function render(first, revision, chosen = index, pin = null) {
   remember(frameKey(first ? options() : cfg, chosen), frames);
   if (((first && pin === null) || updating) && chosen === index && view === 'before') view = 'after';
 }
+function reportEditor(photo) {
+  const states = { 0: sharedLook.get(inputMode), ...discBank(photo) };
+  const editor = {};
+  for (const [key, state] of Object.entries(states)) {
+    if (!state) continue;
+    const { data, enabled } = state.history;
+    if (enabled && (+key > 0) === (photo.moon_index > 0)) continue;
+    editor[key] = { look: { ...state.look, grade: data }, enabled };
+  }
+  return editor;
+}
+
+function restoreEditors(session, frames) {
+  const rows = frames.map((f) => f.report.settings);
+  const current = rows[index];
+  inputMode = current.mode === 'post' ? 'post' : 'auto';
+  model = session.algorithm;
+  calibration = session.calibration;
+  calName = calibration ? '处理报告' : '';
+  modeState.clear();
+  sharedLook.clear();
+  post.clear();
+  lunarOnly = rows.some((c) => c.moon_index < 0 && c.moon_only);
+  const entry = ({ look, enabled }) => ({
+    look: { ...look, grade: enabled ? look.grade : post.neutral() },
+    history: { data: look.grade, undo: [], redo: [], enabled },
+  });
+  const shared = session.editors[rows.findIndex((c) => c.moon_index <= 0)]?.[0]
+    ?? session.editors[0][0];
+  if (shared) sharedLook.set(inputMode, entry(shared));
+  else {
+    restore({ ...defaults, ...limbDefaults, palette: 'neutral', order: 'RGB', invert: 'none',
+      ...(postOnly() ? { stretch: false, saturation: 1 } : {}) });
+    sharedLook.set(inputMode, currentLook());
+  }
+  photos.forEach((p, i) => {
+    const c = rows[i];
+    const tz = c.when.match(/[+-]\d\d:\d\d$/)?.[0];
+    p.time = tz ? c.when.slice(0, -6) : c.when.replace(/Z$/, '');
+    p.tz = tz ?? (c.when.endsWith('Z') ? '+00:00' : local.tz);
+    Object.assign(p, { lat: c.lat, lon: c.lon, elevation: c.elevation,
+      timeSource: '处理报告', moon_index: c.moon_index, discBanks: {} });
+    for (const [id, state] of Object.entries(session.editors[i]))
+      if (+id > 0) discBank(p)[id] = entry(state);
+    const settings = pickControls(c, ['encoding', ...Object.keys(discAnalysis)]);
+    if (!multi() && c.mode === 'full') {
+      Object.assign(settings, pickControls(c, ['ref_encoding', 'ref_when', 'ref_lat', 'ref_lon', 'ref_crop']));
+      p.setup = { ref: frames[i].report.reference_profile ? p.setup?.ref : null, settings };
+    } else delete p.setup;
+    p.reportOptions = multi() || c.mode !== 'full' ? settings : null;
+  });
+  setDirection(current);
+  restoreTarget();
+  view = 'after';
+}
+
+function importReport(file) {
+  if (!ready()) return notify('请先打开处理报告对应的原片');
+  if (file.size > 64 * 1024 ** 2) return notify('处理报告超过 64 MiB');
+  closePopup();
+  if (setupWindow.open) closeSetup();
+  return task('正在核对原片并恢复处理报告', async () => {
+    const path = multi() ? 'joint/restore?index=' + index : 'restore';
+    const data = await (await request(path, {}, file)).json();
+    await render(true, undefined, index, null, data);
+    fit();
+    notify(data.restored.message);
+  });
+}
+$('loadReport').onclick = () => {
+  closePopup();
+  $('reportFile').value = '';
+  $('reportFile').click();
+};
+$('reportFile').onchange = (e) => {
+  if (e.target.files[0]) importReport(e.target.files[0]);
+};
+
 function processingLabel() {
   if (postOnly()) return '正在打开后期调整';
   return multi() ? '正在逐张识别取景并校色' : '正在识别月面并校色';
@@ -2573,9 +2658,9 @@ function save(blob, filename) {
 }
 function exportExt(fmt, photo) {
   if (fmt === 'cutout' || fmt === 'original') fmt = photo.report.cutout_format;
-  return fmt === 'png' || fmt === 'mask' ? 'png' : 'tif';
+  return fmt === 'jpg' ? 'jpg' : fmt === 'png' || fmt === 'mask' ? 'png' : 'tif';
 }
-function exportFile(fmt, group = false, scope = 'merged') {
+function exportFile(fmt, group = false, scope = 'merged', bits = null) {
   const data = fmt === 'report' || fmt === 'csv';
   task(data ? '正在生成数据文件' : '正在渲染原始尺寸图像', async () => {
     const config = options();
@@ -2589,21 +2674,27 @@ function exportFile(fmt, group = false, scope = 'merged') {
       (config.defringe ? '_limb' : '');
     const stem = active().name.replace(/\.[^.]+$/, '') + '_' + look + variant;
     if (fmt === 'report') {
-      const report = multi() ? await (await request('joint/report', config)).json() : active().report;
-      if (multi()) report.observations.forEach((o, i) => (o.source = photos[i].name));
-      else report.source = photos[chosen].name;
+      saveTarget();
+      const report = await (await request(multi() ? 'joint/report' : 'report', config)).json();
+      if (multi()) report.observations.forEach((o, i) => {
+        o.source = photos[i].name;
+        o.output.editor = reportEditor(photos[i]);
+      });
+      else Object.assign(report, { source: photos[chosen].name, editor: reportEditor(active()) });
       save(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }), stem + '.json');
     } else if (fmt === 'csv') {
       save(await (await request('joint/csv', config)).blob(), 'consensus.csv');
     } else {
       const path = group ? 'joint/archive' : multi() ? 'joint/export' : 'export';
-      const blob = await (await request(path + '?index=' + chosen + '&fmt=' + fmt + '&scope=' + scope, config)).blob();
+      const query = new URLSearchParams({ index: chosen, fmt, scope });
+      if (bits !== null) query.set('bits', bits);
+      const blob = await (await request(path + '?' + query, config)).blob();
       save(
         blob,
         group
           ? 'MoonPalette_' + look + variant + '.zip'
           : scope === 'separate' ? stem + '_' + fmt + '.zip'
-          : stem + (['png', 'tiff'].includes(fmt) ? '' : '_' + fmt) + '.' + exportExt(fmt, photos[chosen]),
+          : stem + (['png', 'tiff', 'jpg'].includes(fmt) ? '' : '_' + fmt) + '.' + exportExt(fmt, photos[chosen]),
       );
     }
   });
@@ -2613,17 +2704,28 @@ $('export').onclick = () => {
   let group = multi() && !individual;
   let selection = 'merged';
   const format = () => $('form').elements.namedItem('format').value;
-  modal('导出图像', '导出', () => exportFile(format(), group, group ? 'merged' : selection));
+  modal('导出图像', '导出', () =>
+    exportFile(format(), group, group ? 'merged' : selection, format() === 'original' ? null : bits.value),
+  );
   dialog.classList.add('exporting');
   details.append($('exportOptions').content.cloneNode(true));
   for (const el of details.querySelectorAll('[data-i]')) el.innerHTML = icon(el.dataset.i);
   const scope = $('exportScope');
   scope.hidden = !multi();
   $('allPhotos').textContent = '全部 ' + photos.length + ' 张 · ZIP';
+  const bits = $('exportBits');
+  let preferred = bits.value;
+  bits.onchange = () => { preferred = bits.value; };
+  const jpg = $('formats').querySelector('input[value=jpg]');
   const refresh = () => {
-    const fmt = format();
     const p = active();
     const separate = !group && selection === 'separate';
+    jpg.disabled = separate;
+    if (separate && jpg.checked) $('formats').querySelector('input[value=png]').checked = true;
+    const fmt = format();
+    $('depthRow').hidden = fmt === 'original';
+    bits.disabled = fmt === 'jpg';
+    bits.value = bits.disabled ? '8' : preferred;
     $('discExport').hidden = $('discExportHint').hidden = !individual || group;
     $('discExportHint').textContent = separate
       ? '每个月盘独立保存为透明图或蒙版，保留原尺寸与位置。未选过的月盘保留原样。'
@@ -2639,9 +2741,14 @@ $('export').onclick = () => {
     hint.textContent = '线性输出仍包含已启用的明度拉伸和后期调整。';
     if (fmt === 'cutout' || fmt === 'original') {
       hint.hidden = false;
-      hint.textContent = '保留画布和当前方向，TIFF 原片导出 TIFF，其他照片导出 PNG。';
+      hint.textContent = (fmt === 'original' ? '保留原片位深。' : '') +
+        '保留画布和当前方向，TIFF 原片导出 TIFF，其他照片导出 PNG。';
+    } else if (fmt === 'jpg') {
+      hint.hidden = false;
+      hint.textContent = 'JPG 仅支持 8 位有损压缩，不支持透明背景。';
     }
-    $('confirm').textContent = group || separate ? '导出 ZIP' : exportExt(fmt, p) === 'png' ? '导出 PNG' : '导出 TIFF';
+    const ext = exportExt(fmt, p);
+    $('confirm').textContent = group || separate ? '导出 ZIP' : '导出 ' + (ext === 'tif' ? 'TIFF' : ext.toUpperCase());
   };
   for (const button of $('discExport').children) {
     button.onclick = () => {

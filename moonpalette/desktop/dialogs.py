@@ -171,7 +171,7 @@ class Gallery(PreviewDialog):
     PREVIEW_KEY = "gallery-detail"
 
     def __init__(self, host, k=0):
-        super().__init__(host, "效果预览", "gallery")
+        super().__init__(host, "配色方案", "gallery")
         self.draft = self.scene.effective
         self.steps = EffectStates(self.page)
         add(self, self.steps)
@@ -800,10 +800,11 @@ def export_dialog(host):
     d = popup(host, "导出图像", 362)
     fmt = combo(
         dict(
-            tiff="TIFF  ·  16 位 sRGB",
-            linear="TIFF  ·  16 位线性 RGB",
-            png="PNG  ·  16 位 sRGB",
-            mask="月面蒙版  ·  16 位 PNG",
+            tiff="TIFF  ·  sRGB",
+            linear="TIFF  ·  线性 RGB",
+            png="PNG  ·  sRGB",
+            jpg="JPG  ·  sRGB",
+            mask="月面蒙版  ·  PNG",
             cutout="处理后月亮  ·  透明底",
             original="原片月亮  ·  透明底",
         )
@@ -825,26 +826,58 @@ def export_dialog(host):
             text = "只应用当前月盘的调整。其他月盘在成片中保留原样。"
         else:
             text = "成片保留画面中的全部调整。蒙版和透明图包含已选过的月盘。"
+        separate = show and target.currentData() == "separate-"
+        fmt.model().item(fmt.findData("jpg")).setEnabled(not separate)
+        if separate and fmt.currentData() == "jpg":
+            fmt.choose("png")
+        update_format()
+
         explanation.setText(text)
 
     scope = Segment({0: "当前照片", 1: f"全部 {len(host.scene.photos)} 张  ·  ZIP"}, update_scope)
     if len(host.scene.photos) > 1:
         add(d, scope)
     add(d, target_row, explanation)
+    fmt.setAccessibleName("图像格式")
+    add(d, row("图像格式", fmt))
+    depth = combo({16: "16 位", 8: "8 位"})
+    depth.setAccessibleName("导出位深")
+    depth_row = row("位深", depth)
+    tip = label("", "muted")
+    tip.setWordWrap(True)
+    add(d, depth_row, tip)
+    preferred = 16
+
+    def remember_depth(index):
+        nonlocal preferred
+        if depth.isEnabled():
+            preferred = depth.itemData(index)
+
+    def update_format(*_):
+        kind = fmt.currentData()
+        depth_row.setVisible(kind != "original")
+        depth.setEnabled(kind != "jpg")
+        depth.choose(8 if kind == "jpg" else preferred)
+        note = {
+            "jpg": "JPG 仅支持 8 位有损压缩，不支持透明背景。",
+            "cutout": "保留透明背景。TIFF 原片导出 TIFF，其余导出 PNG。",
+            "original": "保留原片位深。TIFF 原片导出 TIFF，其余导出透明 PNG。",
+        }.get(kind, "")
+        tip.setText(note)
+        tip.setVisible(bool(note))
+
+    depth.currentIndexChanged.connect(remember_depth)
+    fmt.currentIndexChanged.connect(update_format)
     target.currentIndexChanged.connect(update_scope)
     update_scope()
-    add(d, row("图像格式", fmt))
-    tip = label("透明底保留画布，TIFF 原片导出 TIFF，其余导出 PNG。", "muted")
-    tip.setWordWrap(True)
-    tip.hide()
-    fmt.currentIndexChanged.connect(
-        lambda: tip.setVisible(fmt.currentData() in ("original", "cutout"))
-    )
-    add(d, tip)
 
     def export(kind):
+        bits = None if fmt.currentData() == "original" else depth.currentData()
         d.accept()
-        host.export(kind)
+        if kind in ("report", "csv"):
+            host.export(kind)
+        else:
+            host.export(kind, bits=bits)
 
     other = add(box(), button("处理报告", kind="link", fn=lambda: export("report")))
     if host.frame.joint.get("indices"):

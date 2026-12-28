@@ -9,7 +9,7 @@ from . import optics
 from .core import INVERT, ORDERS, PALETTES, Processor, Settings
 from .crops import Disc
 from .eclipse import NOTES
-from .files import load, output_extension
+from .files import load, output_depth, output_extension
 from .orientation import MODES
 from .partial import Calibration
 
@@ -167,11 +167,11 @@ def _joint(args):
     )
     args.out.mkdir(parents=True, exist_ok=True)
     for file, proc, cfg in zip(files, result.calibrated, settings):
-        file.write_bytes(proc.export(cfg, args.format))
+        file.write_bytes(proc.export(cfg, args.format, bits=args.bits))
         print(file, *proc.report(cfg)["warnings"])
     doc = replace(result, settings=settings).report()
     for r, name, path in zip(doc["observations"], args.images, files):
-        r.update(source=name.name, file=path.name, format=args.format)
+        r.update(source=name.name, file=path.name, format=args.format, bits=args.bits)
     info.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf8")
     sites.write_bytes(result.site_csv())
     print(
@@ -193,6 +193,7 @@ def main():
     run = commands.add_parser("process")
     run.add_argument("images", type=Path, nargs="+")
     run.add_argument("--reference", type=Path)
+    run.add_argument("--report", type=Path, help="从处理报告恢复单张原片的参数和蒙版")
     run.add_argument("--mode", choices=["auto", "full", "partial", "post"], default="auto")
     run.add_argument(
         "--calibration", type=Path, help="Load a full-disc calibration in partial mode"
@@ -204,7 +205,9 @@ def main():
     run.add_argument("--encoding", choices=["auto", "linear", "srgb"], default="auto")
     run.add_argument("--ref-encoding", choices=["auto", "linear", "srgb"], default="auto")
     run.add_argument(
-        "--format", choices=["linear", "tiff", "png", "mask", "cutout", "original"], default="tiff"
+        "--format",
+        choices=["linear", "tiff", "png", "jpg", "jpeg", "mask", "cutout", "original"],
+        default="tiff",
     )
     run.add_argument("--sigma", type=float)
     run.add_argument("--moon-index", type=int, help="多月盘照片中选择一个月盘，0 表示全部统一处理")
@@ -275,10 +278,19 @@ def main():
     multi.add_argument("--fixed-sigma", action="store_false", dest="auto_sigma", default=None)
     multi.add_argument("--encoding", choices=["auto", "linear", "srgb"], default="auto")
     multi.add_argument(
-        "--format", choices=["tiff", "linear", "png", "mask", "cutout", "original"], default="tiff"
+        "--format",
+        choices=["tiff", "linear", "png", "jpg", "jpeg", "mask", "cutout", "original"],
+        default="tiff",
     )
     multi.add_argument("--out", required=True, type=Path)
     for command in (run, multi):
+        command.add_argument(
+            "--bits",
+            "--bit-depth",
+            type=int,
+            choices=(8, 16),
+            help="导出位深，JPG 仅限 8 位，原片月亮保留原位深",
+        )
         command.add_argument(
             "--allow-blood-moon", action="store_true", help="确认继续处理疑似血月照片"
         )
@@ -318,6 +330,11 @@ def main():
             help="Stretch luminance and enhance chroma (default 6x)",
         )
     args = parser.parse_args()
+    if args.cmd in ("joint", "process"):
+        try:
+            args.bits = output_depth(args.format, args.bits)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.cmd == "joint":
         try:
             _preflight(args)
@@ -329,6 +346,8 @@ def main():
 
         return serve(getattr(args, "port", 8917), not getattr(args, "no_browser", False))
     try:
+        if args.report and (len(args.images) != 1 or args.grade or args.calibration):
+            parser.error("--report 需要一张对应原片，不能同时指定后期预设或整月参数")
         if args.when and (args.lat is None or args.lon is None):
             parser.error("--when requires --lat and --lon")
         if args.ref_when and (args.ref_lat is None or args.ref_lon is None or not args.reference):
@@ -379,9 +398,12 @@ def main():
                 proc, cfg = next(auto_group)
             else:
                 proc = Processor(load(file), ref)
-                cfg = _observation(defaults, proc.input, args)
-                if args.mode == "auto":
-                    cfg = proc.prepare_auto(cfg)
+                if args.report:
+                    proc, cfg = proc.restore_report(args.report)
+                else:
+                    cfg = _observation(defaults, proc.input, args)
+                    if args.mode == "auto":
+                        cfg = proc.prepare_auto(cfg)
             suffix = args.format if args.format in ("mask", "cutout", "original") else "palette"
             target = f"_moon{cfg.moon_index}" if cfg.moon_index > 0 else ""
             base = args.out / (file.stem + target + "_" + suffix)
@@ -389,11 +411,12 @@ def main():
             sidecar = Path(str(base) + ".json")
             if dst.exists() or sidecar.exists():
                 parser.error(f"目标文件已存在 {base}")
-            result = proc.export(cfg, args.format)
+            result = proc.export(cfg, args.format, bits=args.bits)
             report = dict(
                 proc.report(cfg),
                 source=file.name,
                 format=args.format,
+                bits=args.bits,
                 reference=args.reference.name if ref is not None else None,
             )
             if report.get("source_match"):

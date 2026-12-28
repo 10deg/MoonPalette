@@ -18,6 +18,7 @@ from . import (
     local,
     optics,
     orientation,
+    reports,
     selection,
     smoothing,
     surface,
@@ -35,7 +36,7 @@ from .analysis import (
     subtract,
 )
 from .crops import Image, match_source
-from .files import InputImage, encode, encode_cutout, linear, load, srgb
+from .files import InputImage, encode, encode_cutout, encode_mask, linear, load, output_depth, srgb
 from .geometry import ephemeris
 from .grading import Grade, apply_grade
 from .locator import locate
@@ -53,6 +54,7 @@ PALETTES = {
     "jade": ((0.92, -0.38), (0.55, 0.81)),
     "iris": ((0.87, 0.66), (-0.48, 1.04)),
     "amber": ((0.75, -0.05), (-0.75, 0.81)),
+    "classic": ((1.18, -0.25), (0.26, 1.06)),
 }
 
 
@@ -514,6 +516,11 @@ class Processor:
     def from_files(cls, source, reference=None):
         return cls(load(source), load(reference) if reference is not None else None)
 
+    def restore_report(self, source):
+        """Return a new processor and settings, leaving this preview untouched."""
+        row = reports.read(source, [self.input], self.ref_input).records[0]
+        return Processor(row.image(self.input), self.ref_input if row.reference else None), row.cfg
+
     def calibration_frame(self, frame, pose):
         """Override to restrict valid training samples after geometric registration."""
         return frame
@@ -667,6 +674,8 @@ class Processor:
             src.moon_pose = self.model.get("pose")
             if moons is not None:
                 src.moon = moons
+            elif self.input.saved_mask:
+                src.moon = self.input.saved_mask.moon
             self.source = src
             self._optical = None
             self._arc = None
@@ -713,7 +722,7 @@ class Processor:
             labels = cv2.resize(labels, shape[::-1], interpolation=cv2.INTER_NEAREST)
         return orientation.apply(labels, self.transform(cfg), labels=True)
 
-    def report(self, cfg):
+    def report(self, cfg, *, portable=True):
         f = self.prepare(cfg)
         transform = self.transform(cfg)
         model = dict(self.model)
@@ -735,7 +744,7 @@ class Processor:
             model["warnings"] = model["warnings"] + [transform["warning"]]
         if cfg.moon_only and not f.moon[1]:
             model["warnings"] = model["warnings"] + ["无法确认月面，已保留原图"]
-        return dict(
+        doc = dict(
             eclipse=f.eclipse,
             monochrome=self.input.monochrome,
             detected_moons=self.input.multiple.count if cfg.moon_index >= 0 else None,
@@ -776,6 +785,9 @@ class Processor:
             valid_fraction=float(f.valid.mean()),
             **model,
         )
+        if portable:
+            doc["restoration"] = reports.pack(self, cfg)
+        return doc
 
     def preview_layers(self, cfg):
         f = self.prepare(cfg)
@@ -816,10 +828,10 @@ class Processor:
             raise ValueError("无效渲染范围")
         return orientation.apply(self._native(cfg, strip, None), transform)[top:bottom]
 
-    def encode_render(self, cfg, rgb, fmt):
+    def encode_render(self, cfg, rgb, fmt, *, bits=None):
         """Encode a full render, preserving untouched sRGB samples exactly."""
         transform = self.transform(cfg)
-        if cfg.moon_only and fmt in ("png", "tiff") and self.encoding == "srgb":
+        if cfg.moon_only and fmt in ("png", "tiff", "jpg", "jpeg") and self.encoding == "srgb":
             # A linear uint16 round trip loses up to six sRGB codes near
             # black. Restore original codes when no resampling is required.
             matrix = np.asarray(transform["matrix"])
@@ -827,18 +839,23 @@ class Processor:
                 alpha = self.export_alpha(cfg)
                 background = orientation.apply(self.raw, transform)
                 return encode(
-                    rgb, fmt, background=background, alpha=orientation.apply(alpha, transform)
+                    rgb,
+                    fmt,
+                    background=background,
+                    alpha=orientation.apply(alpha, transform),
+                    bits=bits,
                 )
-        return encode(rgb, fmt)
+        return encode(rgb, fmt, bits=bits)
 
     def export_alpha(self, cfg):
         return selection.alpha(
             self.source, self.raw.shape[:2], height=len(self.raw), matte=discs.matte(self, cfg)
         )
 
-    def export(self, cfg, fmt):
+    def export(self, cfg, fmt, *, bits=None):
+        bits = output_depth(fmt, bits)
         if fmt not in ("mask", "cutout", "original"):
-            return self.encode_render(cfg, self.render(cfg), fmt)
+            return self.encode_render(cfg, self.render(cfg), fmt, bits=bits)
         transform = self.transform(cfg)
         w, h = transform["output_size"]
         if w * h > 200_000_000:
@@ -848,13 +865,13 @@ class Processor:
         alpha = self.export_alpha(cfg)
         alpha = orientation.apply(alpha, transform)
         if fmt == "mask":
-            return cv2.imencode(".png", alpha)[1].tobytes()
+            return encode_mask(alpha, bits)
         if fmt == "original":
             rgb = self.input.raw
         else:
             rgb = self._native(replace(cfg, moon_only=True), 256, None, isolated=True)
         return encode_cutout(
-            orientation.apply(rgb, transform), alpha, self.input, fmt == "original"
+            orientation.apply(rgb, transform), alpha, self.input, fmt == "original", bits=bits
         )
 
     def _native(self, cfg, strip, rows, *, isolated=False):

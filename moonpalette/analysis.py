@@ -23,7 +23,10 @@ def local_level(clean, peak, side):
     return np.log(np.clip(smooth / peak, 0.09, 0.9) / 0.3)
 
 
-def preview(raw, encoding, limit=1440):
+PREVIEW_LIMIT = 1440
+
+
+def preview(raw, encoding, limit=PREVIEW_LIMIT):
     h, w = raw.shape[:2]
     s = min(1.0, limit / max(h, w))
     if s == 1:

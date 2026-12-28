@@ -319,7 +319,7 @@
           <section id="effects">
             <h2>
               <button class="fold" aria-expanded="true" aria-controls="effectsBody">
-                <i data-i="right"></i>效果预览
+                <i data-i="right"></i>配色方案
               </button>
               <button id="savePalette" class="sub" title="把当前通道、分级与颜色调整存为我的配色">
                 <i data-i="bookmark"></i>存为配色
@@ -334,7 +334,7 @@
               </button>
             </h2>
             <div class="panelBody" id="effectsBody">
-              <button id="expandDeck" title="查看所有效果预览" aria-label="查看所有效果预览" disabled>
+              <button id="expandDeck" title="查看所有配色方案" aria-label="查看所有配色方案" disabled>
                 <canvas width="104" height="104" id="currentThumb" hidden></canvas>
                 <span
                   ><b id="currentLook">等待导入照片</b
@@ -668,6 +668,11 @@
       <button id="saveGrade" title="保存配色、基础调整、月缘修复和各项后期参数">
         <i data-i="download"></i>保存后期预设
       </button>
+      <hr />
+      <button id="loadReport" title="从处理报告恢复当前原片的参数和月面蒙版">
+        <i data-i="open"></i>导入处理报告 JSON
+      </button>
+      <input type="file" id="reportFile" accept=".json" hidden />
       <input type="file" id="gradeFile" accept=".json" hidden />
     </div>
     <div class="flyout" id="orientMenu" hidden>
@@ -721,17 +726,19 @@
       <div id="formats" role="radiogroup" aria-label="图像格式">
         <label
           ><input type="radio" name="format" value="tiff" checked /><b>TIFF</b
-          ><span>16 位 sRGB</span></label
+          ><span>sRGB</span></label
         >
-        <label><input type="radio" name="format" value="png" /><b>PNG</b><span>16 位 sRGB</span></label>
+        <label><input type="radio" name="format" value="png" /><b>PNG</b><span>sRGB</span></label>
         <label
           ><input type="radio" name="format" value="linear" /><b>线性 TIFF</b
-          ><span>16 位 RGB</span></label
+          ><span>线性 RGB</span></label
         >
-        <label><input type="radio" name="format" value="mask" /><b>月面蒙版</b><span>16 位 PNG</span></label>
+        <label><input type="radio" name="format" value="jpg" /><b>JPG</b><span>sRGB</span></label>
+        <label><input type="radio" name="format" value="mask" /><b>月面蒙版</b><span>PNG</span></label>
         <label><input type="radio" name="format" value="cutout" /><b>处理后月亮</b><span>透明底</span></label>
         <label><input type="radio" name="format" value="original" /><b>原片月亮</b><span>透明底</span></label>
       </div>
+      <label id="depthRow">导出位深 <select id="exportBits" aria-label="导出位深"><option value="16">16 位</option><option value="8">8 位</option></select></label>
       <p id="exportHint" hidden></p>
       <div id="exportData">
         <button type="button" class="sub" id="saveReport">

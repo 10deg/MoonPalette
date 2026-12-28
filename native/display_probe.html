@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>MoonPalette · 静态屏幕测试</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101216;color:#e5edf7;font:14px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+main{display:grid;place-items:center;height:100vh}
+#moon{width:min(92vw,70vh);display:block}
+header,footer{position:absolute;width:100%;left:0;text-align:center}
+header{top:2vh}footer{bottom:2vh}strong{font-size:17px}
+p{margin:6px 0;color:#bcc9da}
+#ramp{display:flex;max-width:min(90vw,740px);margin:auto}
+#ramp span{flex:1;font-variant-numeric:tabular-nums;font-size:12px;color:#fff;padding:5px 0}
+#ramp span:nth-child(n+4){color:#101216}
+button,input::file-selector-button{font:inherit;background:#bedbff;color:#111923;border:0;border-radius:6px;padding:4px 14px;cursor:pointer;margin:0 6px}
+dialog{max-width:min(560px,95vw);border:1px solid #58677b;background:#1e2530;color:inherit;border-radius:12px;padding:22px}
+dialog::backdrop{background:#000a}label{display:block;margin:14px 0}
+output{display:block;white-space:pre-wrap;color:#badbff;margin:16px 0}
+@media(max-height:600px){header p,footer p{display:none}#moon{width:min(88vw,60vh)}}
+</style>
+<header><strong>MoonPalette　静态屏幕测试</strong>　<button id="compare">比较两张截图</button>
+<p>单屏按 F11 全屏，移开鼠标，保持画面不动。正常和过亮时各保存一张全屏 PNG，再点上方按钮。</p></header>
+<main><img id="moon" src="data:image/png;base64,@@MOON@@" alt="均衡 126 静态参考图"></main>
+<footer><div id="ramp"></div><p>固定灰阶 · 观察灰块和月面是否同步变化，尤其是最右边的亮灰与白色。</p></footer>
+<dialog id="box"><strong>截图像素对比</strong><p>请选择相同位置、相同分辨率的两张完整单屏截图，避免光标和通知挡住月面。仅在本机浏览器里解码到 8 位 sRGB。结果不能测量屏幕实际发光亮度。</p>
+<label>正常时 <input type="file" accept="image/png" id="first"></label>
+<label>过亮时 <input type="file" accept="image/png" id="second"></label>
+<output id="result" aria-live="polite"></output>
+<button id="run">比较月面中心</button><button id="back">返回静态图</button></dialog>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+for(const n of [0,32,64,128,160,192,208,224,232,240,248,255]){
+  const patch=document.createElement('span');
+  patch.style.backgroundColor='rgb('+[n,n,n].join(',')+')';
+  patch.textContent=n;el('ramp').append(patch);
+}
+el('compare').onclick=()=>el('box').showModal();
+el('back').onclick=()=>el('box').close();
+for(const id of ['first','second'])el(id).onchange=()=>el('result').textContent='';
+async function sample(file){
+  const url=URL.createObjectURL(file),img=new Image();
+  try{
+    img.src=url;await img.decode();
+    const w=img.naturalWidth,h=img.naturalHeight,n=Math.floor(.32*Math.min(w,h));
+    const c=document.createElement('canvas');c.width=c.height=n;
+    const ctx=c.getContext('2d',{colorSpace:'srgb'});
+    ctx.drawImage(img,-Math.floor((w-n)/2),-Math.floor((h-n)/2));
+    return {w,h,n,data:ctx.getImageData(0,0,n,n).data};
+  }finally{URL.revokeObjectURL(url)}
+}
+function comparePixels(a,b){
+  if(a.w!==b.w||a.h!==b.h)return '截图尺寸不同，请保持相同的屏幕和分辨率。';
+  let changed=0,total=0,max=0;
+  const pixels=a.n*a.n;
+  for(let i=0;i<a.data.length;i+=4){
+    const r=b.data[i]-a.data[i],g=b.data[i+1]-a.data[i+1],bl=b.data[i+2]-a.data[i+2];
+    const d=Math.max(Math.abs(r),Math.abs(g),Math.abs(bl));
+    if(d)changed++;
+    max=Math.max(max,d);total+=.2126*r+.7152*g+.0722*bl;
+  }
+  const mean=total/pixels;
+  return '中央 '+a.n+' × '+a.n+' 像素　变化 '+changed+' / '+pixels+'\n最大通道差 '+max+' / 255　平均灰度变化 '+(mean>0?'+':'')+mean.toFixed(2)+'\n\n'+
+   (!changed?'这块区域在两张截图中完全相同。若肉眼亮度仍反复变化，优先排查显示节能、自动亮度和屏幕设置。':
+    '截图中存在差异。先排除位置、缩放和鼠标变化。若大量像素同步变亮，再换查看器、切换 HDR 状态分别复测。');
+}
+el('run').onclick=async()=>{
+  const a=el('first').files[0],b=el('second').files[0],out=el('result');
+  if(!a||!b){out.textContent='请分别选择两张 PNG 截图。';return}
+  el('run').disabled=true;
+  try{out.textContent=comparePixels(await sample(a),await sample(b))}
+  catch{out.textContent='无法解码，请使用普通 PNG 截图。'}
+  finally{el('run').disabled=false}
+};
+</script></html>

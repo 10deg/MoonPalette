@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from . import orientation, selection
-from .files import encode_cutout, linear, output_extension
+from .files import encode_cutout, encode_mask, linear, output_depth, output_extension
 
 # Geometry, profile interpretation and observation metadata belong to the photo.
 ANALYSIS = ("auto_align", "remove_sky", "protect", "use_anchor", "spatial", "gradient")
@@ -128,8 +128,11 @@ def native(proc, cfg, active, strip, rows, isolated):
     return active
 
 
-def write_separate(archive, proc, cfg, fmt, prefix):
+def write_separate(archive, proc, cfg, fmt, prefix, *, bits=None):
     """One straight-alpha original-size file per ID. Unvisited discs use the source."""
+    if fmt in ("jpg", "jpeg"):
+        raise ValueError("逐盘透明图不支持 JPG，请选择 PNG 或 TIFF")
+    bits = output_depth(fmt, bits)
     if cfg.moon_index < 1 or fmt not in ("mask", "png", "tiff", "linear", "cutout", "original"):
         raise ValueError("请在逐个处理模式选择月盘导出格式")
     transform = proc.transform(cfg)
@@ -144,7 +147,7 @@ def write_separate(archive, proc, cfg, fmt, prefix):
         )
         alpha = orientation.apply(alpha, transform)
         if fmt == "mask":
-            data = cv2.imencode(".png", alpha)[1].tobytes()
+            data = encode_mask(alpha, bits)
         else:
             original_srgb = False
             if fmt == "original":
@@ -167,17 +170,18 @@ def write_separate(archive, proc, cfg, fmt, prefix):
                 fmt == "original",
                 fmt=fmt,
                 srgb_samples=original_srgb,
+                bits=bits,
             )
             del rgb
         archive.writestr(f"{prefix}_moon{n}.{ext}", data)
         del data
 
 
-def export(proc, cfg, fmt, scope="merged"):
+def export(proc, cfg, fmt, scope="merged", *, bits=None):
     if scope == "merged":
-        return proc.export(cfg, fmt)
+        return proc.export(cfg, fmt, bits=bits)
     if scope == "current":
-        return proc.export(replace(cfg, moon_edits=()), fmt)
+        return proc.export(replace(cfg, moon_edits=()), fmt, bits=bits)
     if scope != "separate" or cfg.moon_index < 1:
         raise ValueError("无效的月盘导出范围")
     size = np.prod(proc.transform(cfg)["output_size"])
@@ -185,5 +189,5 @@ def export(proc, cfg, fmt, scope="merged"):
         raise ValueError("分盘导出超过 640 MiB，请用桌面版或逐盘选择当前月盘导出")
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=2) as archive:
-        write_separate(archive, proc, cfg, fmt, "MoonPalette")
+        write_separate(archive, proc, cfg, fmt, "MoonPalette", bits=bits)
     return stream.getvalue()

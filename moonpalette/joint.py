@@ -783,7 +783,7 @@ class JointResult:
             joint=self.diagnostics,
             observations=[
                 # A verified crop uses its source directly. It has no independent fit.
-                dict(output=p.report(c), independent=None if p.model.get("source_match") else b.report(c))
+                dict(output=p.report(c), independent=None if p.model.get("source_match") else b.report(c, portable=False))
                 for p, b, c in zip(self.calibrated, self.independent, self.settings)
             ],
         )

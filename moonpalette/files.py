@@ -1,5 +1,6 @@
 """RGB file I/O. All colour conversions are explicit and separate from decoding."""
 
+import hashlib
 import io
 import struct
 import zlib
@@ -73,7 +74,36 @@ def read(data):
 def output_extension(fmt, cutout_format):
     if fmt in ("cutout", "original"):
         fmt = cutout_format
+    if fmt in ("jpg", "jpeg"):
+        return "jpg"
     return "png" if fmt in ("mask", "png") else "tif"
+
+
+def output_depth(fmt, bits=None):
+    """Resolve the file precision separately from the processing pipeline."""
+    if fmt == "original":
+        if bits is not None:
+            raise ValueError("原片月亮保留原始位深，请勿指定导出位深")
+        return None
+    jpeg = fmt in ("jpg", "jpeg")
+    if bits is None:
+        return 8 if jpeg else 16
+    if type(bits) is not int or bits not in (8, 16):
+        raise ValueError("请选择 8 位或 16 位输出")
+    if jpeg and bits != 8:
+        raise ValueError("JPG 只支持 8 位输出")
+    return bits
+
+
+def _quantize(rgb, bits):
+    """Round uint16 samples to the nearest 8-bit code after transfer encoding."""
+    if bits == 16:
+        return rgb
+    return ((np.arange(65536, dtype="u4") + 128) // 257).astype("u1")[rgb]
+
+
+def encode_mask(alpha, bits=None):
+    return cv2.imencode(".png", _quantize(alpha, output_depth("mask", bits)))[1].tobytes()
 
 
 def _png(rgb, payload):
@@ -100,8 +130,11 @@ def _native16(rgb):
     return rgb
 
 
-def encode_cutout(rgb, alpha, source, original, *, fmt="cutout", srgb_samples=False):
+def encode_cutout(rgb, alpha, source, original, *, fmt="cutout", srgb_samples=False, bits=None):
     """Straight alpha. Preserve native samples/profile for ungraded extracts."""
+    if fmt in ("jpg", "jpeg"):
+        raise ValueError("JPG 不支持透明背景，请选择 PNG 或 TIFF")
+    bits = output_depth("original" if original else fmt, bits)
     tiff = output_extension(fmt, source.cutout_format) == "tif"
     if original:
         profile = source.profile
@@ -110,8 +143,10 @@ def encode_cutout(rgb, alpha, source, original, *, fmt="cutout", srgb_samples=Fa
     else:
         rgb = _native16(rgb) if srgb_samples else _srgb16(rgb)
         profile = _profile() if tiff else None
+    if not original:
+        rgb = _quantize(rgb, bits)
     if rgb.dtype == np.uint8:
-        alpha = np.rint(alpha / 257).astype("u1")
+        alpha = _quantize(alpha, 8)
     elif rgb.dtype == np.float32:
         alpha = alpha.astype("f") / 65535
     rgba = cv2.merge((*cv2.split(rgb), alpha))
@@ -136,17 +171,22 @@ def encode_cutout(rgb, alpha, source, original, *, fmt="cutout", srgb_samples=Fa
     return _png(cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA), payload)
 
 
-def encode(rgb, fmt, *, background=None, alpha=None):
+def encode(rgb, fmt, *, background=None, alpha=None, bits=None):
     """rgb is always linear uint16. Embed sRGB ICC only on encoded output."""
-    if fmt not in ("png", "tiff", "linear"):
+    if fmt not in ("png", "tiff", "linear", "jpg", "jpeg"):
         raise ValueError("不支持该导出格式")
+    bits = output_depth(fmt, bits)
     if fmt != "linear":
         rgb = _srgb16(rgb)
         if background is not None:
             np.copyto(rgb, _native16(background), where=(alpha == 0)[..., None])
+    rgb = _quantize(rgb, bits)
     if fmt == "png":
         return _png(rgb[..., ::-1], b"sRGB\0")
     stream = io.BytesIO()
+    if fmt in ("jpg", "jpeg"):
+        Image.fromarray(rgb).save(stream, "JPEG", quality=95, subsampling=0, icc_profile=_profile())
+        return stream.getvalue()
     profile = None
     if fmt == "tiff":
         profile = _profile()
@@ -184,6 +224,7 @@ class InputImage:
         self.cutout_format = cutout_format
         self.profile = profile
         self.raw = raw
+        self.saved_mask = None
         self._capture = capture
         self.encoding = fallback
         self.label = "未标记"
@@ -208,6 +249,15 @@ class InputImage:
             ):
                 self.warning = "ICC 不支持或已损坏，已按格式推定曲线，请检查输入"
                 self.encoding = fallback
+
+    @cached_property
+    def fingerprint(self):
+        """Match the decoded observation, independent of filenames and capture metadata."""
+        digest = hashlib.sha256(f"{self.raw.shape}:{self.raw.dtype}:{self.encoding}".encode())
+        digest.update(self.profile or b"")
+        for start in range(0, len(self.raw), 256):
+            digest.update(np.ascontiguousarray(self.raw[start : start + 256]))
+        return digest.hexdigest()
 
     @cached_property
     def eclipse_preview(self):
