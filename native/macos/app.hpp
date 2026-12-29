@@ -81,7 +81,6 @@ vector<Path> View::pickFiles(bool exporting, const wstring &ext, wstring stem, b
 void View::captureImage() {
     if (!capturing)
         return;
-    capturing = false;
     cv::Mat pixels(pixelH, pixelW, CV_8UC4);
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     dc = CGBitmapContextCreate(pixels.data, pixelW, pixelH, 8, pixels.step[0], space,
@@ -105,6 +104,7 @@ void View::captureImage() {
         fprintf(stderr, "capture: %s\n", e.what());
         quitCode = 2;
     }
+    capturing = false;
     [NSGraphicsContext restoreGraphicsState];
     if (dc)
         CGContextRelease(dc);
