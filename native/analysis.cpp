@@ -14,7 +14,7 @@ static float percentile(vector<float> x, float p) {
     std::nth_element(x.begin(), x.begin() + i, x.end());
     return x[i];
 }
-int eclipse(const Mat &image) {
+int eclipse(const Mat &image, const Capture &capture) {
     Mat rgb;
     double f = std::min(1., 512. / std::max(image.cols, image.rows));
     resize(image, rgb, Size(), f, f, INTER_AREA);
@@ -63,6 +63,18 @@ int eclipse(const Mat &image) {
     float hi = percentile(values, .90f), lo = percentile(values, .05f);
     if (lo < .002 || lo > .13 * hi)
         return 0;
+    if (capture.when.empty()) {
+        // A terminator can fit the same arc. Without an observing time,
+        // require measurable signal on the dark side of the proposed shadow.
+        int deep = 0, signal = 0;
+        for (auto p : inner)
+            if (smooth.at<float>(p) < .11f * hi) {
+                ++deep;
+                signal += level.at<float>(p) > .005f;
+            }
+        if (deep > .02 * inner.size() && signal < .7 * deep)
+            return 0;
+    }
     Mat dark = smooth < hi * .165, rim;
     morphologyEx(dark, rim, MORPH_GRADIENT, Mat());
     vector<Point2f> arc;
@@ -97,8 +109,29 @@ int eclipse(const Mat &image) {
             for (auto pt : inner)
                 good += ((norm((Point2f(pt) - center) / r - dir * mid) < radius) ==
                          bool(dark.at<uchar>(pt)));
-            if (good > .945 * inner.size())
-                return 1;
+            if (good <= .945 * inner.size())
+                continue;
+            if (!eclipsePossible(capture))
+                return 0;
+            if (capture.when.empty()) {
+                // Stretching the terminator can leave measurable light across
+                // the inner arc. Test a separate annulus inside the proposed
+                // shadow: a missing outer disc is evidence of a lunar phase.
+                int ring = 0, signal = 0;
+                for (int y = 0; y < level.rows; ++y)
+                    for (int x = 0; x < level.cols; ++x) {
+                        Point2f q = (Point2f(x, y) - center) / r;
+                        float d2 = q.dot(q);
+                        if (d2 < .875f * .875f || d2 > .955f * .955f ||
+                            norm(q - dir * mid) > radius - .03f)
+                            continue;
+                        ++ring;
+                        signal += level.at<float>(y, x) > .005f;
+                    }
+                if (ring > .01 * inner.size() && signal < .5 * ring)
+                    return 0;
+            }
+            return 1;
         }
     }
     return 0;
@@ -342,6 +375,16 @@ Vec3d sunlight(const Capture &c) {
     return normalize(Vec3d(sun.data()));
 }
 
+// A candidate shadow must be compatible with the Earth and Sun being in
+// nearly the same direction as seen from the Moon. Keep a generous tolerance
+// for camera clocks. A missing timestamp leaves the image test unchanged.
+bool eclipsePossible(const Capture &c) {
+    if (c.when.empty())
+        return true;
+    auto earth = interpolateTable<12>(epoch(c));
+    return normalize(Vec3d(earth.data())).dot(sunlight(c)) >= std::cos(3 * CV_PI / 180);
+}
+
 static Observer observer(const Capture &c) {
     double days = epoch(c);
     auto v = interpolateTable<12>(days);
@@ -393,25 +436,162 @@ Plan plan(const Frame &f) {
     }
     double c = std::cos(angle), s = std::sin(angle), a = f.flipX ? -1 : 1, b = f.flipY ? -1 : 1,
            d = mirror ? -1 : 1;
-    return {Matx22d(c * a * d, -s * a, s * b * d, c * b)};
+    return {Matx22d(c * a * d, -s * a, s * b * d, c * b), f.crop};
 }
-Size Plan::size(Size s) const {
+Size Plan::canvas(Size s) const {
     auto len = [&](int i) {
         return int(
             std::ceil(std::abs(matrix(i, 0)) * s.width + std::abs(matrix(i, 1)) * s.height - 1e-8));
     };
     return {len(0), len(1)};
 }
+Rect2d cropFraction(Rect r, Size s) {
+    CV_Assert(!r.empty() && (r & Rect({}, s)) == r);
+    return {double(r.x) / s.width, double(r.y) / s.height,
+            double(r.width) / s.width, double(r.height) / s.height};
+}
+Rect Plan::region(Size s) const {
+    Size out = canvas(s);
+    if (crop == fullCrop)
+        return Rect({}, out);
+    int l = std::clamp(cvRound(crop.x * out.width), 0, out.width - 1);
+    int t = std::clamp(cvRound(crop.y * out.height), 0, out.height - 1);
+    int r = std::clamp(cvRound(crop.br().x * out.width), l + 1, out.width);
+    int b = std::clamp(cvRound(crop.br().y * out.height), t + 1, out.height);
+    return {l, t, r - l, b - t};
+}
+Size Plan::size(Size s) const { return region(s).size(); }
 Point2f Plan::map(Point2f p, Size s, bool inverse) const {
     auto center = [](Size sz) { return Vec2d((sz.width - 1) * .5, (sz.height - 1) * .5); };
     Vec2d x(p.x, p.y);
-    auto a = center(s), b = center(size(s));
+    auto offset = region(s).tl();
+    auto a = center(s), b = center(canvas(s)) - Vec2d(offset.x, offset.y);
     auto t = inverse ? matrix.t() * (x - b) + a : matrix * (x - a) + b;
     return Point2f(t[0], t[1]);
 }
+// Largest centred, axis-aligned rectangle whose corners are within the
+// source. Used for close-ups and unregistered frames without a whole disc.
+static Rect inscribed(Size src, const Plan &view) {
+    Size dst = view.canvas(src);
+    double a = std::abs(view.matrix(0, 0)), b = std::abs(view.matrix(0, 1));
+    if (std::min(a, b) < 1.e-10)
+        return Rect({}, dst);
+    Rect best;
+    // Reserve the cubic interpolation footprint and allow for the half-pixel
+    // centre offset by matching the parity of the expanded canvas.
+    for (int w = dst.width; w > 0; w -= 2) {
+        double limit = std::min((src.width - 4 - a * w) / b, (src.height - 4 - b * w) / a);
+        if (limit < 1)
+            continue;
+        int h = int(std::min(double(dst.height), limit));
+        h -= (dst.height - h) % 2;
+        if (int64_t(w) * h > best.area())
+            best = Rect((dst.width - w) / 2, (dst.height - h) / 2, w, h);
+    }
+    return best.empty() ? Rect({}, dst) : best;
+}
+
+// Rotating a frame full of terrain can leave a surprisingly small clean
+// rectangle. Expand it to protect the central 98% on each axis of the
+// projected mask, so at most 4% of the labelled terrain is lost.
+static Rect terrainCrop(const Mat &labels, Size src, const Plan &view) {
+    Rect inner = inscribed(src, view);
+    Size dst = view.canvas(src);
+    if (inner.size() == dst)
+        return inner;
+    Mat projected = view.apply(labels, true);
+    int budget = countNonZero(projected) / 100;
+    auto extent = [&](int axis, int length) {
+        Mat bins;
+        reduce(projected, bins, axis, REDUCE_SUM, CV_32S);
+        int lo = 0, hi = int(bins.total()), sum = 0;
+        auto p = bins.ptr<int>();
+        while (lo < hi && sum + p[lo] <= budget)
+            sum += p[lo++];
+        sum = 0;
+        while (lo < hi && sum + p[hi - 1] <= budget)
+            sum += p[--hi];
+        double scale = double(length) / bins.total();
+        return Range(cvFloor(lo * scale), cvCeil(hi * scale));
+    };
+    // Single-disc labels are zero or one. Use the oriented preview to avoid
+    // allocating another full-size raster for a composition suggestion.
+    auto x = extent(0, dst.width), y = extent(1, dst.height);
+    return inner | (Rect(x.start, y.start, x.size(), y.size()) & Rect({}, dst));
+}
+
+Rect suggestedCrop(const Frame &frame, bool trimCorners) {
+    auto view = plan(frame);
+    view.crop = fullCrop; // Repeated suggestions never crop the previous crop.
+    Size src = frame.image->raw.size(), dst = view.canvas(src);
+    const auto &labels = frame.labels;
+    if (trimCorners || !frame.count() || labels.empty())
+        return inscribed(src, view);
+
+    // Bound all labelled discs, including unselected moons. The two extremes
+    // of each scanline suffice under an affine transform.
+    double sx = double(src.width) / labels.cols, sy = double(src.height) / labels.rows;
+    double l = dst.width, r = 0, t = dst.height, b = 0;
+    auto project = [&](double x, double y, double radius) {
+        Point2f p = view.map(Point2f(float((x + .5) * sx - .5), float((y + .5) * sy - .5)), src);
+        l = std::min(l, p.x + .5 - radius);
+        t = std::min(t, p.y + .5 - radius);
+        r = std::max(r, p.x + .5 + radius);
+        b = std::max(b, p.y + .5 + radius);
+    };
+    double pixel = .5 * std::hypot(sx, sy);
+    for (int y = 0; y < labels.rows; y++) {
+        auto row = labels.ptr<uchar>(y);
+        int first = 0, last = labels.cols - 1;
+        while (first <= last && !row[first])
+            ++first;
+        if (first > last)
+            continue;
+        while (!row[last])
+            --last;
+        project(first, y, pixel);
+        project(last, y, pixel);
+    }
+    if (r <= l || b <= t)
+        return inscribed(src, view);
+    // Include the dark half of a crescent when a reliable entire disc fits.
+    for (int i = 0; i < frame.count(); ++i) {
+        const auto &m = frame.modelAt(i + 1);
+        auto pose = frame.count() == 1 ? frame.savedPose.value_or(m.pose) : m.pose;
+        double x = pose(0, 2), y = pose(1, 2), radius = .5 * m.diameter;
+        if (m.matches >= 12 && radius > 0 &&
+            std::min({(x + .5) * sx, (y + .5) * sy,
+                      src.width - (x + .5) * sx, src.height - (y + .5) * sy}) >= radius - 2 * pixel)
+            project(x, y, radius);
+        else if (frame.count() == 1)
+            return terrainCrop(labels, src, view);
+    }
+    // Retain a small sky margin. A near-frame-filling Moon can extend beyond
+    // the largest inscribed rectangle. Prefer a little padding to a cut limb.
+    double longSide = std::max(r - l, b - t);
+    double pad = std::max(3., .06 * longSide);
+    if (frame.count() == 1) {
+        // For an off-centre Moon the default sky margin may reach past the
+        // sensor. Limit the square by its inverse projection onto both axes.
+        auto center = view.map(Point2f(.5 * (l + r - 1), .5 * (t + b - 1)), src, true);
+        double room = std::min({center.x + .5, center.y + .5,
+                                src.width - center.x - .5, src.height - center.y - .5});
+        double span = std::abs(view.matrix(0, 0)) + std::abs(view.matrix(0, 1));
+        pad = std::clamp((room - 4) / span - .5 * longSide, 3., pad);
+    }
+    auto interval = [&](double start, double end, int length) {
+        auto span = frame.count() == 1 ? longSide : end - start;
+        int count = std::min(length, cvCeil(span + 2 * pad));
+        int first = std::clamp(cvRound((start + end - count) / 2), 0, length - count);
+        return Range(first, first + count);
+    };
+    auto x = interval(l, r, dst.width), y = interval(t, b, dst.height);
+    return Rect(x.start, y.start, x.size(), y.size());
+}
+
 Mat Plan::apply(const Mat &input, bool label) const {
     if (norm(matrix - Matx22d::eye()) < 1e-10)
-        return input;
+        return crop == fullCrop ? input : input(region(input.size())).clone();
     auto dst = size(input.size());
     if (int64_t(dst.width) * dst.height > 200000000)
         throw std::runtime_error("size");
@@ -424,6 +604,8 @@ Mat Plan::apply(const Mat &input, bool label) const {
         bool x = matrix(0, 0) + matrix(0, 1) < 0, y = matrix(1, 0) + matrix(1, 1) < 0;
         if (x || y)
             flip(result, result, x ? (y ? -1 : 1) : 0);
+        if (crop != fullCrop)
+            result = result(region(input.size())).clone();
     } else {
         auto d = map({}, input.size());
         warpAffine(input, result,

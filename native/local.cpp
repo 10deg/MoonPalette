@@ -64,6 +64,7 @@ void render(const Path &file, const Path &home, const J &options) {
     // This test worker also supports combining balance with its custom stretch curve.
     // Do not run the desktop adaptive pass twice or change legacy comparisons.
     c.moonBalance = c.highlightGuard = false;
+    c.autoColor = c.phaseColor = c.terrainColor = c.aberration = c.smoothEdges = false;
     c.highlightRelief = 0;
     c.choosePalette(std::clamp(options.value("palette", post ? 0 : frame.defaultPalette()), 0, 8));
     c.stretch = !post && options.value("stretch", true);

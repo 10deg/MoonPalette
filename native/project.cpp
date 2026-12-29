@@ -191,11 +191,18 @@ static Controls readLook(Controls c, const J &input) {
 // Keep extra appearance settings out of the strict legacy Settings schema.
 static J lightSettings(const Controls &c) {
     return {{"moon_balance", c.moonBalance}, {"moon_target", c.moonTarget},
+            {"auto_color", c.autoColor}, {"phase_color", c.phaseColor}, {"terrain_color", c.terrainColor},
+            {"aberration", c.aberration}, {"smooth_edges", c.smoothEdges},
             {"highlight_relief", c.highlightRelief}, {"highlight_guard", c.highlightGuard}};
 }
 static void readLight(Controls &c, const J &v) {
     require(v.is_object());
     c.moonBalance = v.value("moon_balance", false);
+    c.autoColor = v.value("auto_color", false);
+    c.phaseColor = v.value("phase_color", false);
+    c.terrainColor = v.value("terrain_color", false);
+    c.aberration = v.value("aberration", false);
+    c.smoothEdges = v.value("smooth_edges", false);
     c.moonTarget = v.contains("moon_target") ? integer(v.at("moon_target"), 110, 150) : balancedTarget;
     c.highlightRelief = v.contains("highlight_relief") ? num(v.at("highlight_relief"), 0, 1) : 0;
     c.highlightGuard = v.value("highlight_guard", false);
@@ -227,12 +234,17 @@ Controls loadPreset(const Controls &c, const Bytes &bytes) {
     out.enabled = true;
     return out;
 }
-static J matrix(const Model &m) {
-    return {{m.transform(0, 0), m.transform(1, 0)}, {m.transform(0, 1), m.transform(1, 1)}};
+static J matrix(const cv::Matx22f &m) {
+    return {{m(0, 0), m(1, 0)}, {m(0, 1), m(1, 1)}};
 }
 Bytes calibration(const Frame &f) {
     auto &im = *f.image;
     auto &m = im.model;
+    // Disc-1 transfers just a global matrix. The crescent intercept is only
+    // meaningful together with its original position and illumination map.
+    auto transferable = f.edit();
+    transferable.phaseColor = false;
+    const auto response = m.responseFor(transferable, f.post);
     require(!m.monochrome && m.matches >= 12);
     Mat y = luminance(im.preview), small;
     double ratio = 176. / std::max(im.raw.cols, im.raw.rows);
@@ -246,9 +258,9 @@ Bytes calibration(const Frame &f) {
                  {"width", im.raw.cols},
                  {"height", im.raw.rows},
                  {"peak", m.peak},
-                 {"center", vec(m.center)},
-                 {"target", vec(m.target)},
-                 {"matrix", matrix(m)},
+                 {"center", vec(response.colored() ? response.center : m.center)},
+                 {"target", vec(response.colored() ? response.target : m.target)},
+                 {"matrix", matrix(response.colored() ? response.matrix : m.transform)},
                  {"field", J::array()},
                  {"geometry", J::array()},
                  {"thumbnail", base64(Bytes(small.datastart, small.dataend))}});
@@ -269,7 +281,8 @@ static constexpr const char *crops[] = {"full", "left", "right"};
 static J record(const Frame &f, const Album &a) {
     const Image *reference = a.reference.get();
     const auto &im = *f.image;
-    const auto &m = f.calibrated ? *f.calibrated : im.model;
+    const auto &m = f.modelAt(f.active);
+    const auto response = m.responseFor(f.edit(), f.post);
     auto actual = [&](int id) {
         auto j = look(f.looks[id]);
         if (!f.looks[id].enabled)
@@ -318,6 +331,8 @@ static J record(const Frame &f, const Album &a) {
     J state = {{"format", "MoonPalette-report-1"},
                {"image", im.fingerprint},
                {"reference", reference ? J(reference->fingerprint) : J(nullptr)}};
+    if (f.crop != fullCrop)
+        state["crop_fraction"] = {f.crop.x, f.crop.y, f.crop.width, f.crop.height};
     if (f.count()) {
         size_t n = f.labels.total();
         Bytes raw(n * 5);
@@ -336,10 +351,12 @@ static J record(const Frame &f, const Album &a) {
                          {"transform", pose},
                          {"data", base64(buf)}};
     }
+    auto outputSize = plan(f).size(im.raw.size());
     J doc = {
         {"version", MP_VERSION},
-        {"source", im.path.filename().u8string()},
+        {"source", im.name().u8string()},
         {"size", {im.raw.cols, im.raw.rows}},
+        {"output_size", {outputSize.width, outputSize.height}},
         {"dtype", im.bits == 8    ? "uint8"
                   : im.bits == 16 ? "uint16"
                                   : "float32"},
@@ -349,19 +366,72 @@ static J record(const Frame &f, const Album &a) {
         {"method", f.post ? "post" : f.method},
         {"detected_moons", f.count()},
         {"monochrome", im.model.monochrome},
-        {"chroma_sigma_px", f.edit().sigma * (f.edit().automatic ? m.smoothing : 1)},
+        {"chroma_sigma_px", m.chromaSigma(f.edit(), f.post)},
         {"smoothing",
          {{"diameter_px", m.diameter}, {"sharpening_gain", m.sharp}, {"scale", m.smoothing}}},
-        {"center", vec(m.center)},
-        {"target", vec(m.target)},
-        {"matrix", matrix(m)},
+        {"center", vec(response.active() ? response.center : m.center)},
+        {"target", vec(response.active() ? response.target : m.target)},
+        {"matrix", matrix(response.active() ? response.matrix : m.transform)},
         {"pairs", m.matches},
         {"before", m.before},
         {"after", m.after},
         {"footer_rows", m.footer},
         {"eclipse", im.eclipse ? J(im.eclipse == 2 ? "blood" : "partial") : J(nullptr)},
         {"input_profile", {{"detected", im.encoding}, {"applied", im.linear ? "linear" : "srgb"}}}};
-    doc["color_fallback"] = m.fallback;
+    doc["color_fallback"] = response.colored() ? !response.validated : m.fallback;
+    if (response.active()) {
+        auto &info = doc["color_response"];
+        info = {{"mode", response.colored() ? "precolored" : "regional"},
+                {"input_spread", response.inputSpread},
+                {"reference_spread", response.referenceSpread},
+                {"stretch_gain", response.stretchGain(m.peak, f.edit())}};
+        if (response.colored()) {
+            info["normalization"] = response.scale;
+            info["matrix_validated"] = response.validated;
+            if (response.crescent) {
+                auto &phase = *response.crescent;
+                info["crescent"] = {{"display_gain", phase.gain},
+                                    {"pivot", vec(phase.pivot)}, {"neutral", vec(phase.neutral)},
+                                    {"drift", {{phase.drift(0, 0), phase.drift(0, 1)},
+                                               {phase.drift(1, 0), phase.drift(1, 1)},
+                                               {phase.drift(2, 0), phase.drift(2, 1)}}}};
+                if (!phase.residual.empty())
+                    info["crescent"]["residual"] = {
+                        {"source", phase.external ? "photo" : m.profile},
+                        {"sites", phase.residualSamples}, {"baseline", phase.residualBase},
+                        {"heldout", phase.residualError}};
+            }
+        } else
+            info["weak_color_gain"] = response.localGain;
+        if (response.validated || response.localGain > 1) {
+            info["baseline_error"] = response.baseline;
+            info["heldout_error"] = response.error;
+            doc["after"] = response.error;
+        }
+    }
+    if (f.legacyRegional)
+        doc["legacy_regional"] = true;
+    if (m.aberration.radius > 0 && !f.post) {
+        auto &a = m.aberration;
+        J info = {{"active", a.enabled(f.edit(), f.post)}, {"radius_px", a.radius}};
+        for (int j = 0; j < 2; ++j) {
+            auto &fit = a.bands[j];
+            if (fit.active())
+                info[j ? "blue" : "red"] = {{"weights", vec(fit.weights)},
+                                              {"aligned_rms", fit.before},
+                                              {"heldout_rms", fit.after}};
+        }
+        doc["chromatic_aberration"] = info;
+    }
+    if (!f.post && m.greenBorder != cv::Vec4i())
+        doc["green_border_px"] = {m.greenBorder[0], m.greenBorder[1], m.greenBorder[2],
+                                  m.greenBorder[3]};
+    if (m.regional())
+        doc["local_calibration"] = {{"method", "regional_offset"},
+                                    {"active", !f.post && !response.colored() && f.edit().anchor &&
+                                                   f.edit().spatial},
+                                    {"baseline_error", m.regionalBase},
+                                    {"heldout_error", response.localGain > 1 ? response.error : m.after}};
     doc["color_reference"] = a.useCGI ? "cgi" : "wac2";
     const auto &reg = im.model.registration;
     if (!im.model.profile.empty()) {
@@ -396,6 +466,10 @@ static J record(const Frame &f, const Album &a) {
                                         reg.transform(0, 1) * reg.transform(1, 0)}};
     } else
         doc["pose"] = nullptr;
+    if (reg.textureScore > 0)
+        doc["pose"]["texture_correlation"] = reg.textureScore;
+    if (reg.detailScore > 0)
+        doc["pose"]["fine_correlation"] = reg.detailScore;
     if (reg.crescentScore > 0) {
         doc["pose"]["origin"] = reg.timed ? "ephemeris" : "crescent";
         doc["pose"]["arc_correlation"] = reg.crescentScore;
@@ -416,6 +490,8 @@ static J record(const Frame &f, const Album &a) {
                 roll ? J(*roll * 180 / CV_PI) : J(nullptr);
         }
     }
+    if (im.isComposite() && !im.bandReport.empty())
+        doc["band_composition"] = J::parse(im.bandReport);
     if (reference)
         doc["reference_profile"] = {{"detected", reference->encoding}};
     return doc;
@@ -426,7 +502,7 @@ Bytes report(const Album &a) {
         return dump(record(a.frames[0], a));
     J rows = J::array();
     for (auto &f : a.frames)
-        rows.push_back({{"source", f.image->path.filename().u8string()}, {"output", record(f, a)}});
+        rows.push_back({{"source", f.image->name().u8string()}, {"output", record(f, a)}});
     return dump({{"observations", rows},
                  {"joint",
                   {{"algorithm", schemes[a.algorithm]},
@@ -498,6 +574,10 @@ Album restore(const Album &source, const Bytes &bytes) {
     for (size_t i = 0; i < a.frames.size(); i++) {
         auto &f = a.frames[i];
         auto &doc = docs[i];
+        const std::string version = doc.value("version", "");
+        f.legacyRegional = doc.value("legacy_regional", false) ||
+                           ((version == "1.2.2" || version == "1.2.3") &&
+                            (doc.contains("local_calibration") || f.count() > 1));
         // Native reports before the WAC trial and Python reports used CGI.
         bool experimental = doc.contains("spectral_profile") &&
                             doc.at("spectral_profile").value("id", "") == "WAC2";
@@ -509,6 +589,8 @@ Album restore(const Album &source, const Bytes &bytes) {
             require(a.useCGI == (reference == "cgi"));
         auto &s = doc.at("settings");
         auto &im = *f.image;
+        if (im.isComposite())
+            require(doc.contains("restoration") && !im.fingerprint.empty());
         require(doc.at("size") == J::array({im.raw.cols, im.raw.rows}) &&
                 doc.at("dtype") == (im.bits == 8    ? "uint8"
                                     : im.bits == 16 ? "uint16"
@@ -544,9 +626,21 @@ Album restore(const Album &source, const Bytes &bytes) {
         f.capture.elevation = num(s.value("elevation", 0.), -500, 10000);
         f.orient = choice(s.value("orientation", "original"), orients);
         f.encoding = choice(s.value("encoding", "auto"), encodings);
+        if (im.isComposite()) {
+            require(f.encoding != 1);
+            f.encoding = 2;
+        }
         f.rotation = num(s.value("rotation", 0.), -360, 360);
         f.flipX = s.value("flip_x", false);
         f.flipY = s.value("flip_y", false);
+        f.crop = fullCrop;
+        if (doc.contains("restoration") && doc.at("restoration").contains("crop_fraction")) {
+            const auto &box = doc.at("restoration").at("crop_fraction");
+            require(box.is_array() && box.size() == 4);
+            f.crop = cv::Rect2d(num(box[0], 0, 1), num(box[1], 0, 1),
+                                num(box[2], 0, 1), num(box[3], 0, 1));
+            require(!f.crop.empty() && f.crop.br().x <= 1. + 1.e-12 && f.crop.br().y <= 1. + 1.e-12);
+        }
         int index = s.contains("moon_index") ? integer(s.at("moon_index"), -1, f.count()) : -1;
         if (index >= 0)
             require(f.count() >= 2 && doc.at("detected_moons") == f.count());
@@ -593,6 +687,7 @@ Album restore(const Album &source, const Bytes &bytes) {
             m.center = saved.center;
             m.target = saved.target;
             m.transform = saved.transform;
+            m.response = {};
             m.field.release();
             m.spectral.reset();
             f.calibrated = m;

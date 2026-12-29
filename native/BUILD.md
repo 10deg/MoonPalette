@@ -7,8 +7,10 @@
 | macos/app.hpp、macos/drawing.hpp | Mac 窗口、文件对话框、鼠标键盘事件、Retina 绘制 |
 | window.cpp | 工作区、工具面板、配色方案、月缘对比、逐盘选择、直方图、历史与异步输入输出 |
 | capture.cpp、analysis.cpp | 输入曲线和矩阵 ICC、Seestar、观测时间、月食、平滑与定向 |
-| geometry.cpp | 站心视角、正反投影、天平动与镜像配准、局部视角求解 |
-| crescent.cpp、spectral.cpp | 细月牙弧线配准、WAC2 分区验证与空间色度校正 |
+| geometry.cpp、detail.cpp | 站心视角、正反投影、天平动与镜像配准、高倍率特写的多尺度地貌匹配和纹理复核 |
+| crescent.cpp、spectral.cpp | 细月牙弧线配准、WAC2 分区验证、光照偏色和月牙校色 |
+| aberration.cpp | 对齐后的线性单通道图像对之间的清晰度差异估计和色差修正 |
+| bands.cpp | RGB 与 LRGB 配准、色差验证、相对校色、亮度拉伸和 16 位合成 |
 | engine.cpp、grade.cpp | LROC 地貌匹配、单图拟合、分块渲染、蒙版和后期 |
 | joint.cpp | 共同位置、参考图、整月裁切检查、稳健拟合与空间校正 |
 | project.cpp、output.cpp | 调整预设、报告与原片校验、透明图、批量 ZIP |
@@ -30,7 +32,11 @@ bash native/build-macos.sh
 .venv/bin/python -m tools.package_macos --check
 ```
 
-生成 `dist/MoonPalette.app` 和 `dist/MoonPalette-1.2.1-macOS-universal.zip`。脚本在首次构建时自动准备 OpenCV 和 JSON 依赖，分别静态编译 arm64 与 x86_64，合成一个 macOS 13 及以上的通用应用。应用使用本地签名，未经 Apple 公证。校验覆盖两个架构、最低系统版本、动态库依赖、签名、压缩包文件内容与执行权限。运行和快捷键见 [Mac 版说明](../docs/macos.md)。
+本机测试时，在 Finder 中双击 `dist/MoonPalette.app` 即可运行，无需解压或安装。每次构建完成后，用该应用试运行并把带版本号的本地应用链接交给测试者。另生成的 `dist/MoonPalette-1.3.0-macOS-universal.zip` 用于分发。
+
+1.3.0 同步构建 Windows x64 和 macOS 通用版。两个平台共用处理引擎、预设及报告格式。发布记录和校验清单由双平台构建脚本生成。
+
+脚本在首次构建时自动准备 OpenCV 和 JSON 依赖，分别静态编译 arm64 与 x86_64，合成一个 macOS 13 及以上的通用应用。应用使用本地签名，未经 Apple 公证。校验覆盖两个架构、最低系统版本、动态库依赖、签名、压缩包文件内容与执行权限。运行和快捷键见 [Mac 版说明](../docs/macos.md)。
 
 ### Windows
 
@@ -42,7 +48,7 @@ bash native/opencv.sh
 bash native/build.sh
 ```
 
-只修改应用代码后重复最后一行即可。缓存位于 `build/native`。Windows 构建生成 `dist/MoonPalette-1.2.1-Windows-x64.exe`。运行 `.venv/bin/python -m tools.package_windows --check` 检查架构和版本号，并计算校验值。程序从 Win32 RCDATA 直接读取内置资源，无需解包至临时目录。只嵌入白名单中的图像、离线校准表、使用说明和许可证。用户可在「关于」中导出说明与许可。构建时用 macOS 的 sips 将内置示例从 1024 × 993 缩至 768 × 744，项目原图不变。旧示例报告应使用原分辨率的文件恢复。
+只修改应用代码后重复最后一行即可。缓存位于 `build/native`。Windows 构建生成 `dist/MoonPalette-1.3.0-Windows-x64.exe`。运行 `.venv/bin/python -m tools.package_windows --check` 检查架构和版本号，并计算校验值。程序从 Win32 RCDATA 直接读取内置资源，无需解包至临时目录。只嵌入白名单中的图像、离线校准表、使用说明和许可证。用户可在「关于」中导出说明与许可。构建时用 macOS 的 sips 将内置示例从 1024 × 993 缩至 768 × 744，项目原图不变。旧示例报告应使用原分辨率的文件恢复。
 
 ## 双平台同步与 GitHub 分支
 
@@ -53,7 +59,7 @@ bash native/build.sh
 .venv/bin/python -m tools.release_desktop check
 ```
 
-`build` 从同一提交重新编译两端的应用代码，检查版本号、平台、示例、图标和七份校准表。确认两端资源一致后在 `dist` 写入 SHA-256 清单和包含提交号的发布记录，创建本地版本标签与两个源码分支。两个分支都保留完整的共用源码和构建脚本，切出任意一个都能独立构建。以 1.2.1 为例，`build/windows/v1.2.1`、`build/macos/v1.2.1` 和 `v1.2.1` 指向相同提交。下一版本新建对应分支，保留旧分支。
+`build` 从同一提交重新编译两端的应用代码，检查版本号、平台、示例、图标和七份校准表。确认两端资源一致后在 `dist` 写入 SHA-256 清单和包含提交号的发布记录，创建本地版本标签与两个源码分支。两个分支都保留完整的共用源码和构建脚本，切出任意一个都能独立构建。以 1.3.0 为例，`build/windows/v1.3.0`、`build/macos/v1.3.0` 和 `v1.3.0` 指向相同提交。下一版本新建对应分支，保留旧分支。
 
 `check` 重新核对当前提交、两个分支、标签、包和校验值。仅在准备上传 GitHub 时执行以下命令。
 
@@ -61,19 +67,91 @@ bash native/build.sh
 .venv/bin/python -m tools.release_desktop push
 ```
 
-`push` 会先执行校验，然后将 `main`、两个平台的版本分支和标签在同一次原子推送中提交到 `origin`。如已有同名分支或标签指向其他提交，停止上传。发布 GitHub Release 时，选择同一标签并附上本次的 Windows EXE、macOS ZIP、`MoonPalette-1.2.1-SHA256.txt` 和 `MoonPalette-1.2.1-release.json`。Git 分支只存可编译源码与项目资源。个人原片、测试报告和构建缓存均留在本机。
+`push` 会先执行校验，然后将 `main`、两个平台的版本分支和标签在同一次原子推送中提交到 `origin`。如已有同名分支或标签指向其他提交，停止上传。发布 GitHub Release 时，选择同一标签并附上本次的 Windows EXE、macOS ZIP、`MoonPalette-1.3.0-SHA256.txt` 和 `MoonPalette-1.3.0-release.json`。Git 分支只存可编译源码与项目资源。个人原片、测试报告和构建缓存均留在本机。
 
 ## 自适应月面明度
 
-两端新照片默认使用明度基准 100、亮区层次 100 和高光颜色通道保护。明度基准滑杆为 75 至 115，显示值加 35 得到原有的参考中值。默认值对应 135。旧报告和预设继续存储实际参考中值。双击可编辑的滑杆或色阶滑块，恢复该项默认值。算法沿用本机对照页的月面直方图与曲线，按亮度分布下调，保留较暗原片。显示的月面中值取自应用所有调整后的预览。
+两端新照片默认使用明度基准 100、亮区层次 100 和高光颜色通道保护。明度基准和实测中值统一由 `lightIndex` 显示。滑杆范围为 75 至 115，内部灰度 135 显示为 100，低于 110 的实测灰度从零线性映射到 75。直方图、曲线及报告里的 `moon_target` 保留原有的 0 至 255 灰度定义。实测中值取自所有调整后的不透明月面。双击滑杆恢复该项默认值。
+
+WAC2 的自适应彩度由两端共享。`editor` 和预设中的 `auto_color` 记录开关，旧报告缺少此字段时关闭适配。离线 `--appearance` 生成的 `color_response` 可核对输入散布、实际拉伸增益和校色验证结果。算法见[校色说明](CALIBRATION.md)。
+
+1.2.5 在 `editor` 和预设的 `light` 中保存 `terrain_color`。旧文件缺此字段时保留原处理。诊断命令使用预先创建的空输出目录。macOS 的程序位于 `dist/MoonPalette.app/Contents/MacOS/MoonPalette`，Windows 使用当版 EXE。
+
+```text
+MoonPalette --appearance crescent.tif out-auto
+MoonPalette --appearance crescent.tif out-ref full.tif
+MoonPalette --bands r.tif g.tif b.tif out-rgb
+MoonPalette --lrgb l.tif r.tif g.tif b.tif out-lrgb
+MoonPalette --lrgb r.tif r.tif g.tif b.tif out-l-from-r
+MoonPalette --lrgb l.tif r.tif g.tif b.tif out-neutral --palette neutral
+MoonPalette --bands ir.tif l.tif uv.tif out-bands auto
+MoonPalette --lrgb l.tif r.tif g.tif b.tif out-keep auto-keep
+MoonPalette --lrgb l.tif r.tif g.tif b.tif out-shadows auto --shadow-color 110 --edge-protection 100
+MoonPalette --bands ir.tif l.tif uv.tif out-direct direct
+MoonPalette --bands r.tif g.tif b.tif out-global wac2
+MoonPalette --bands r.tif g.tif b.tif out-spatial wac2-spatial 4.5
+```
+
+前两条会校验报告恢复效果，输出 8 位预览和 16 位 PNG。`color_response.crescent.residual` 记录所用基准、样本数及残差的内部验证。
+
+`--bands` 按 R、G、B 顺序接收路径，以 G 为亮度基准。`--lrgb` 按 L、R、G、B 顺序接收路径，以 L 为亮度基准。L 可复用 R、G、B 中任一文件，三个颜色通道仍须互异。复用关系写入合成报告的 `L.shared_with`。文件名无须通道标记。旧命令 `--bands-auto` 已停用，返回非零状态。原 IR、L、UV 命令的三个位置分别对应 R、G、B。
+
+默认或显式指定 `auto` 可自动选择相对校色方式、色彩倍率并拉伸亮度。`auto-keep` 保留原始线性亮度。手动方式 `direct`、`wac2`、`wac2-spatial` 均保留原亮度，可追加 1、3、4.5、6 或 9 作为色彩倍率。手动要求的校色未通过检验、输入错误或配准失败时命令返回非零状态。处理阶段的错误写在输出目录旁。
+
+桌面版支持从配色预览直接进入主界面。桌面版复用内存中的 16 位 sRGB 底图、预览和配色参数。合成图没有来源文件路径，原始通道路径仅用于保护输入文件。处理报告以底图像素和色彩配置校验恢复条件。运行 `native.check_workspace` 时会分别从空工作区和已有照片测试直接进入、配色还原、撤销及报告恢复。
+
+桌面版仅为通过 WAC2 校验的多通道合成创建内存缓存。滑杆位于配色预览底部。拖动时更新组合预览，释放后由后台更新全尺寸底图。命令行单次合成不分配交互缓存。`native.check_workspace` 的 `bands-live` 场景采用已知曝光的合成数据，模拟连续拖动和复位，核对缓存命中、缩放位置、撤销记录以及最后的 16 位结果是否与命令行独立合成一致。
+
+1.2.18 将右下角的单图切换按钮改为纯图标。照片图标表示原图，绿色星光图标表示处理效果。
+
+1.2.17 在顶栏和照片信息中统一使用「仅后期」，多通道合成图仍以此模式进入主界面。
+
+1.2.16 的桌面版在导入内置示例时默认选择北极朝上，沿用手动定向后的自动裁剪。普通导入保持原方向。回归会对比默认打开示例和手动选择北极朝上的预览。
+
+1.2.15 增加亮度通道复用和画布裁剪。回归检查覆盖 L 分别复用 R、G、B 及显式选择 G 与留空的等价性。`--capture` 的 `crop` 场景验证斜转自动裁剪、底部裁剪按钮、框选、撤销和重做。`--verify` 检查裁剪坐标正逆映射、直角变换、去黑角与新旧报告恢复。
+
+命令行仍以指定的输出目录保存结果。可以在最后追加 `--palette` 和基础配色名，支持 `classic`、`neutral`、`pearl`、`copper`、`ocean`、`mineral`、`jade`、`iris`、`amber`。省略时，WAC2 选择 `classic`，直接合成和通道相对平衡选择 `neutral`。报告的 `palette` 记录实际使用的配色。
+
+`--bands` 与 `--lrgb` 可在命令末尾追加 `--shadow-color 0…150`（暗部保色）和 `--edge-protection 50…150`（坑缘保护）。参数为整数百分比，默认均为 100，与 `--palette` 可任意排序，每项限写一次。直接合成 `direct` 不接受这两个参数。自动退回通道相对平衡时不应用暗部调节。`report.json` 的 `shadows` 记录 `color_percent`、`edge_protection_percent` 和 `applied`。暗部保色为 0 时停用额外保色，`applied` 为假。在桌面版进入主界面后，工作区报告将上述合成记录放在 `band_composition`，当前配色以工作区的编辑参数为准。
+
+成功后输出 16 位 sRGB `output.tif` 和诊断用的 `report.json`。后者不用于工作区恢复。报告按 R、G、B 和可选的 L 行记录图像信息，`mapping`、`luminance` 和 `size` 分别记录合成方式、亮度基准和输出尺寸。`affine` 从亮度图坐标映射到各原片，`flow` 和 `psf` 记录局部配准与色差修正。`tone.applied` 记录实际是否拉伸。
+
+`requested`、`method`、`strength` 分别记录请求方式、实际方式和实际倍率。自动模式优先选用 `wac2-spatial`，空间检验不足时选 `wac2` 并记录 `fallback=band_field`。未通过 WAC2 全局检验时选 `relative` 并记录 `fallback=band_wac`，`relative` 对象给出实拍通道的平衡依据。
+
+1.2.4 在报告的 `editor` 和预设的 `light` 中保存 `phase_color`、`aberration`、`smooth_edges`。旧报告缺少这些字段时保持原路径。新图的月缘参考权重和接近完全不透明处的高光保护平滑过渡，减少跨平台舍入产生的孤立亮点。诊断时检查 `color_response.crescent`、`chromatic_aberration`，以及旧版工作区的 `legacy_regional`。`--appearance` 同时检验纯色增益、跨色块的模糊差异、无地貌信号的渐变和有效月牙拟合。不要将单滤镜红外照片作为 RGB 测试金标准。
+
 预览在校色后、手动后期前测量。导出和局部预览从同一完整预览计算曲线，所有分块使用同一条曲线。逐月盘处理独立测量，统一处理使用合并蒙版。新参数保存在报告的 editor 和预设的 light 字段中。旧报告未记录自动平衡时按关闭恢复，避免对已有曲线重复调整。旧版程序可读取公共设置，会忽略新增参数。
 
 ## 离线回归
 
-以下 PowerShell 命令在项目根目录运行。使用装好项目测试依赖的 Python 环境，并将单文件 EXE 放在 dist 中。测试需要本地原片和项目模拟集。每次选择新的输出目录。诊断模式不会覆盖已有文件。
+在项目根目录运行，使用装好测试依赖的 Python。准备本地两张上海实拍 TIFF、黑白 PNG 和两张 Seestar 原片。两端共用[工作区检查](check_workspace.py)。脚本从 `2026-11-24.tif` 定位月盘，使用种子 21 按需生成 29 张第二档 16 位 TIFF，包括三月盘输入。运行时需为模拟图和诊断输出预留约 2 GiB 空间。
+
+Windows 上运行
 
 ```powershell
-$app = "dist/MoonPalette-1.2.1-Windows-x64.exe"
+python -m native.check_workspace --run dist/MoonPalette-1.3.0-Windows-x64.exe
+```
+
+macOS 上运行
+
+```sh
+.venv/bin/python -m native.check_workspace --run dist/MoonPalette.app/Contents/MacOS/MoonPalette
+```
+
+默认在独立临时目录中完成测试。正常结束、检查失败或按 Ctrl+C 时均会清理。若要保留本轮截图、报告与导出文件，在 `--run` 前加一个新的输出目录，例如 `results/parity/test01`。模拟 TIFF 仍会自动清理。对保留的结果再执行 `python -m native.check_workspace results/parity/test01` 可复核输出。
+
+### 手动逐项检查
+
+需要手动调试或使用固定路径的旧脚本时，用 `python -m native.check_workspace --with-inputs` 启动相应命令。例如在 Windows 先运行下面一行，随后在新开的 PowerShell 中执行下一组命令。完成后输入 `exit` 返回，临时的 `results/observation-stress/tiff` 随之清理。如果此目录已存在，脚本会停止并保留原内容。
+
+```powershell
+python -m native.check_workspace --with-inputs powershell -NoProfile
+```
+
+每次选择新的输出目录。诊断模式不会覆盖已有文件。
+
+```powershell
+$app = "dist/MoonPalette-1.3.0-Windows-x64.exe"
 $out = "results/parity/test01"
 $nov = "2026-11-24.tif"
 $may = "2026-05-31.tif"

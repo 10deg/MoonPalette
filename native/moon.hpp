@@ -16,6 +16,44 @@ using Path = std::filesystem::path;
 using Bytes = std::vector<unsigned char>;
 using V2 = cv::Vec2f;
 using V3 = cv::Vec3f;
+// Estimate a smooth, two-component correction. Nearby samples in the same
+// block belong to the same validation fold. A zero prior fades the field
+// where observations are scarce, including outside the shared footprint.
+struct ResidualField {
+    struct Site {
+        cv::Point2f pt;
+        V2 value;
+        int fold;
+    };
+    std::vector<Site> sites;
+    float sigma, prior, amount;
+    void add(cv::Point2f point, V2 value) {
+        float block = 1.5f * sigma;
+        sites.push_back({point, value, (int(point.x / block) + 2 * int(point.y / block)) % 4});
+    }
+    V2 predict(cv::Point2f p, int hold = -1) const {
+        V2 sum{};
+        float total = prior;
+        for (const auto &s : sites) {
+            auto d = s.pt - p;
+            float r2 = d.dot(d) / (sigma * sigma);
+            if (r2 > 12 || s.fold == hold)
+                continue;
+            float w = std::exp(-.5f * r2);
+            sum += s.value * w;
+            total += w;
+        }
+        return sum * (amount / total);
+    }
+    cv::Mat grid(cv::Size size, int side) const {
+        cv::Mat result(side, side, CV_32FC2);
+        for (int j = 0; j < side; ++j)
+            for (int i = 0; i < side; ++i)
+                result.at<V2>(j, i) = predict({(i + .5f) * size.width / side - .5f,
+                                              (j + .5f) * size.height / side - .5f});
+        return result;
+    }
+};
 using Curve = std::vector<std::array<float, 2>>;
 inline const Curve lineCurve = {{0, 0}, {255, 255}};
 inline const std::array<V3, 3> identity = {V3(100, 0, 0), V3(0, 100, 0), V3(0, 0, 100)};
@@ -63,6 +101,11 @@ float balanceMidtones(Curve &, const MoonHistogram &, int target);
 inline constexpr int balancedTarget = 135;
 // Display 100 at the current default without reinterpreting stored absolute values.
 inline constexpr int lightOffset = balancedTarget - 100;
+// Use the slider's scale for the measured median as well. Below the slider
+// range, taper to black rather than reporting negative lightness.
+inline constexpr int lightIndex(int gray) {
+    return gray >= 110 ? gray - lightOffset : (gray * (110 - lightOffset) + 55) / 110;
+}
 struct Controls {
     float saturation = 6, strength = 1, sigma = 2.5f;
     bool stretch = true, enabled = true, automatic = false, defringe = false, align = true,
@@ -70,11 +113,13 @@ struct Controls {
     int palette = 0, order = 0, invert = 0, limb = 0, gradient = 0;
     // Optional display adjustments. Never used to fit calibration or masks.
     float highlightRelief = 0;
-    bool highlightGuard = false, moonBalance = false;
+    bool highlightGuard = false, moonBalance = false, autoColor = false;
+    bool phaseColor = false, terrainColor = false, aberration = false, smoothEdges = false;
     int moonTarget = balancedTarget;
     // New documents opt in. Older reports retain their original display curve.
-    void resetLight() {
-        moonBalance = highlightGuard = true;
+    void resetAppearance() {
+        moonBalance = highlightGuard = autoColor = true;
+        terrainColor = phaseColor = aberration = smoothEdges = true;
         highlightRelief = 1;
         moonTarget = balancedTarget;
     }
@@ -90,6 +135,41 @@ struct Sample {
     V2 x, y;
     cv::Point pt;
     cv::Point2f atlas;
+    float logLight = 0;
+};
+// The two input planes are co-registered, linear and of equal size. A positive
+// coefficient means the measured band is softer than the reference plane.
+struct BandResponse {
+    V2 weights{};
+    float before = 0, after = 0;
+    bool active() const { return before > 0; }
+};
+BandResponse fitBandResponse(const cv::Mat &reference, const cv::Mat &band, const cv::Mat &valid,
+                             float radius);
+void correctBand(const cv::Mat &reference, cv::Mat &band, const BandResponse &, float radius);
+// Explicit destination roles, independent of filter names: R, G, B, optional L.
+using BandFiles = std::array<Path, 4>;
+enum class BandColor { Auto, Direct, Wac, Spatial, Relative };
+// Percent of the recommended WAC2 shadow recovery and edge protection.
+struct BandShadows {
+    int color = 100, edge = 100;
+    bool operator==(BandShadows other) const { return color == other.color && edge == other.edge; }
+    static constexpr int minColor = 0, maxColor = 150, minEdge = 50, maxEdge = 150;
+    bool valid() const {
+        return color >= minColor && color <= maxColor && edge >= minEdge && edge <= maxEdge;
+    }
+};
+inline constexpr std::array<float, 5> bandGains{1.f, 3.f, 4.5f, 6.f, 9.f};
+inline constexpr int defaultBandGain(BandColor mode) {
+    return mode == BandColor::Auto || mode == BandColor::Spatial ? 2 : 3;
+}
+struct Aberration {
+    float radius = 0; // original pixels
+    std::array<BandResponse, 2> bands{};
+    bool active() const { return bands[0].active() || bands[1].active(); }
+    bool enabled(const Controls &c, bool post) const {
+        return active() && c.aberration && c.align && !post && c.invert < 2;
+    }
 };
 // East longitude, north latitude and apparent disc diameter, all in degrees.
 using Viewpoint = cv::Vec3d;
@@ -102,32 +182,97 @@ struct Registration {
     int templatePhase = 0;
     double crescentScore = 0;
     int arcSectors = 0;
+    double textureScore = 0, detailScore = 0;
 };
 // Rows: centred camera ratios, offset, five flat-field terms, and log
 // brightness with its two linear spatial interactions.
 using SpectralFit = cv::Matx<float, 11, 2>;
+struct CrescentColor {
+    cv::Matx22f matrix{};
+    cv::Matx<float, 3, 2> drift{};
+    cv::Mat light, residual;
+    bool external = false;
+    float residualBase = 0, residualError = 0;
+    int residualSamples = 0;
+    V2 target{}, pivot{}, neutral{};
+    float baseline = 0, error = 0, gain = 1, sigma = 0;
+    V2 offset(float x, float y, float logLight) const {
+        return drift.t() * V3(x, y, logLight);
+    }
+    V2 displayColor(V2 color) const;
+    V2 applyResidual(V2 color, V3 field) const {
+        return neutral + (color - neutral + V2(field[0], field[1])) * field[2];
+    }
+};
+// Estimated once from the registered photograph. Keep the base fit intact
+// for legacy reports, manual calibration and the unadapted view.
+struct ColorResponse {
+    static constexpr float maxGain = 1.85f;
+    float inputSpread = 0, referenceSpread = 0, scale = 1, localGain = 1;
+    float baseline = 0, error = 0;
+    int median = 0;
+    bool validated = false;
+    V2 center{}, target{};
+    cv::Matx22f matrix = cv::Matx22f::eye();
+    cv::Mat field;
+    std::optional<CrescentColor> crescent;
+    bool colored() const { return scale < 1; }
+    bool active() const { return colored() || localGain > 1; }
+    V2 correct(V2 x) const { return matrix * (x - center) + target; }
+    float stretchGain(float peak, const Controls &cfg) const;
+    V2 enhance(V2 x) const;
+};
 struct Model {
     std::string profile;
     int referenceSide = 0;
     float referenceGain = 1;
     std::optional<SpectralFit> spectral;
     float spectralError = 0, spatialBase = 0;
+    float regionalBase = 0, regionalP90 = 0;
+    bool regional() const { return regionalBase > 0 && !field.empty(); }
+    ColorResponse response;
+    ColorResponse responseFor(const Controls &cfg, bool post) const {
+        if (!cfg.autoColor || post || cfg.invert >= 2 || !cfg.anchor || !cfg.strength ||
+            (response.localGain > 1 && (!cfg.spatial || !regional())))
+            return {};
+        auto r = response;
+        if (!cfg.phaseColor || !cfg.spatial || cfg.gradient == 2)
+            r.crescent.reset();
+        if (r.crescent) {
+            if (!cfg.terrainColor)
+                r.crescent->residual.release();
+            r.matrix = r.crescent->matrix;
+            r.target = r.crescent->target;
+            r.baseline = r.crescent->baseline;
+            r.error = r.crescent->error;
+            r.validated = true;
+        }
+        return r;
+    }
     Registration registration;
     bool geodetic = false;
     cv::Mat training;
     V3 sky{};
+    cv::Vec4i greenBorder{}; // left, top, right, bottom in sensor pixels
     cv::Point2f shifts[2]{};
+    Aberration aberration;
     V2 center{}, target{};
     cv::Matx22f transform = cv::Matx22f::eye();
     cv::Matx23d pose{};
     cv::Mat field, jointField;
     cv::Matx<float, 3, 2> exposure = cv::Matx<float, 3, 2>::zeros();
     float exposureGain = 0;
-    std::vector<Sample> samples;
+    std::vector<Sample> samples, rimSamples;
     int matches = 0;
     float before = 0, after = 0, peak = 0, diameter = 0, smoothing = 1, sharp = 1;
     bool monochrome = false, partial = false, fallback = false;
     int footer = 0;
+    float chromaSigma(const Controls &cfg, bool post) const {
+        float value = cfg.sigma * (cfg.automatic ? smoothing : 1);
+        if (cfg.automatic && value > .1f && response.crescent && responseFor(cfg, post).crescent)
+            value = std::hypot(value, response.crescent->sigma);
+        return std::min(36.f, value);
+    }
 };
 struct Capture {
     std::string when, source;
@@ -135,10 +280,20 @@ struct Capture {
 };
 struct Image {
     Path path;
+    // For a live composite there is no backing file. Source paths are kept
+    // locally for overwrite checks, never used as the name of the result.
+    BandFiles bandSources;
+    std::string bandReport; // Recipe and diagnostics only. No file paths or pixels.
+    bool isComposite() const { return !bandSources[0].empty(); }
+    Path name() const {
+        if (!isComposite())
+            return path.filename();
+        return bandSources[3].empty() ? L"RGB · 临时合成" : L"LRGB · 临时合成";
+    }
     cv::Mat raw, preview, alpha, labels, original;
     Bytes icc;
     std::string fingerprint, encoding;
-    bool linear = false, tiff = false, useCGI = false;
+    bool linear = false, tiff = false, useCGI = false, legacyRegional = false;
     int bits = 16, eclipse = 0;
     Capture capture, fittedCapture;
     Model model;
@@ -148,14 +303,18 @@ struct Image {
     cv::Mat previewView(const Controls &) const;
     Bytes exportFile(const Controls &, bool mask, Format format = Format::Png, int bits = 16) const;
 };
+// Normalized edges in the oriented canvas, independent of preview resolution.
+inline const cv::Rect2d fullCrop(0, 0, 1, 1);
 struct Frame {
     std::shared_ptr<Image> image;
     std::array<Controls, 10> looks;
     std::array<bool, 10> visited{};
     int active = 0;
     bool post = false, only = true, flipX = false, flipY = false;
+    bool legacyRegional = false;
     int orient = 0, encoding = 0;
     float rotation = 0;
+    cv::Rect2d crop = fullCrop;
     Capture capture;
     cv::Mat alpha, labels;
     std::vector<cv::Point2f> centers;
@@ -170,6 +329,11 @@ struct Frame {
     Bytes manual;
     Controls &edit() { return looks[active]; }
     const Controls &edit() const { return looks[active]; }
+    const Model &modelAt(int id) const {
+        if (calibrated)
+            return *calibrated;
+        return id && id <= int(image->models.size()) ? image->models[id - 1] : image->model;
+    }
     void select(int n);
     void mode(bool postOnly);
     int defaultPalette() const {
@@ -195,26 +359,62 @@ struct Album {
     std::string csv, diagnosis;
     Frame &current() { return frames.at(index); }
     const Frame &current() const { return frames.at(index); }
+    bool hasComposite() const {
+        return std::any_of(frames.begin(), frames.end(),
+                           [](const Frame &f) { return f.image->isComposite(); });
+    }
 };
+struct BandCache;
+struct BandComposite {
+    Frame frame; // Calibrated, unstylized pixels and a separate, editable display look.
+    std::string report;
+    BandColor selected;
+    bool stretched;
+    BandShadows shadows{};
+    std::shared_ptr<BandCache> cache;
+};
+BandComposite composeBands(const BandFiles &files, BandColor mode = BandColor::Auto, float strength = 0,
+                           bool stretch = true, int palette = -1, BandShadows shadows = {},
+                           bool interactive = false);
+cv::Mat previewBandShadows(const BandComposite &, BandShadows);
+BandComposite renderBandShadows(BandComposite, BandShadows);
+Frame bandPaletteFrame(cv::Mat bgr, int palette);
+void prepareBandWorkspace(Frame &, const BandFiles &);
+std::string fingerprint(const Image &, const cv::Mat &);
 struct Plan {
     cv::Matx22d matrix = cv::Matx22d::eye();
+    cv::Rect2d crop = fullCrop;
+    cv::Size canvas(cv::Size) const;
+    cv::Rect region(cv::Size) const;
     cv::Size size(cv::Size) const;
     cv::Point2f map(cv::Point2f, cv::Size, bool inverse = false) const;
     cv::Mat apply(const cv::Mat &, bool labels = false) const;
 };
+cv::Rect2d cropFraction(cv::Rect, cv::Size);
+cv::Rect suggestedCrop(const Frame &, bool trimCorners = false);
 using Confirm = std::function<bool(int)>;
 struct Cancelled : std::exception {};
 Image open(const Path &, const Path &, bool linear, Confirm confirm = {}, int encoding = -1);
 Frame loadFrame(const Path &, const Path &, Confirm, int encoding = 0, bool post = false);
+std::optional<Frame> compositeFrame(const cv::Mat &bgr);
+V3 classicColor(V2 chroma, float light, float gain);
 void metadata(Image &, const Bytes &, const cv::Mat &, int);
 
-int eclipse(const cv::Mat &);
+int eclipse(const cv::Mat &, const Capture &);
+bool eclipsePossible(const Capture &);
 void measure(Image &, const cv::Mat &);
 void fitSpectral(Model &, const cv::Mat &);
 inline cv::Vec<float, 11> spectralBasis(V2 c, float x, float y, float light) {
     return {c[0], c[1], 1, x, y, x * x - .2f, y * y - .2f, x * y, light, x * light, y * light};
 }
 void prepareField(Model &, const cv::Mat &);
+bool fitRegional(Model &, cv::Size, bool weak, float displayGain = 1);
+ColorResponse fitColorResponse(const Model &, cv::Size);
+int colorFold(const Sample &);
+ColorResponse colorSpread(const std::vector<Sample> &, int holdout);
+void fitCrescentColor(Model &, const cv::Mat &clean, const cv::Mat &atlas, const cv::Mat &valid);
+bool fitCrescentResidual(Model &, cv::Size, const Image *reference = nullptr, int crop = 0);
+V2 fieldAt(const cv::Mat &, cv::Point, cv::Size);
 Path dataFile(const char *);
 void validateTime(const Capture &);
 Viewpoint ephemeris(const Capture &);
@@ -229,7 +429,11 @@ Registration solveDisc(const std::vector<cv::Point2f> &pixels,
                        const std::vector<cv::Point2f> &atlas, bool mirror,
                        const std::optional<Viewpoint> &, cv::Size, double);
 Registration solveLocal(const std::vector<cv::Point2f> &, const std::vector<cv::Point2f> &, bool,
-                        const std::optional<Viewpoint> &, const cv::Mat &, double);
+                        const std::optional<Viewpoint> &, const cv::Mat &, double, bool sparse = false);
+std::vector<Registration> detailCandidates(const cv::Mat &, const cv::Mat &, const cv::Mat &,
+                                            const cv::Mat &, const std::optional<Viewpoint> &, double);
+bool verifyDetail(Registration &, const cv::Mat &, const cv::Mat &,
+                  const std::vector<cv::Point2f> &, const std::vector<cv::Point2f> &);
 Registration solveCrescent(const cv::Mat &, const cv::Mat &, const std::optional<Viewpoint> &);
 cv::Mat wacColors();
 void updateGeometry(Album &);

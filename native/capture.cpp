@@ -24,7 +24,7 @@ std::string utf8(const std::wstring &v) {
 std::wstring wide(const string &v) {
     return std::filesystem::u8path(v).wstring();
 }
-static string fingerprint(const Image &im, const Mat &rgb) {
+string fingerprint(const Image &im, const Mat &rgb) {
     string s = "(" + std::to_string(rgb.rows) + ", " + std::to_string(rgb.cols) + ", 3):" +
                (im.bits == 32   ? "float32"
                 : im.bits == 16 ? "uint16"

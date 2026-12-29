@@ -117,19 +117,91 @@ static int run(const mp::Path &home, std::vector<std::wstring> a) {
     mp::setHome(home);
     int n = int(a.size());
     try {
+        if (n >= 2 && a[1] == L"--bands-auto")
+            return 1; // Retired: never infer channel roles from names or selection order.
+        if (n >= 2 && (a[1] == L"--bands" || a[1] == L"--lrgb")) {
+            const bool hasL = a[1] == L"--lrgb";
+            const int red = hasL ? 3 : 2, outIndex = red + 3;
+            int palette = -1;
+            mp::BandShadows shadows;
+            bool colorSet = false, edgeSet = false;
+            while (n >= outIndex + 3 && a[n - 2].rfind(L"--", 0) == 0) {
+                const auto &flag = a[n - 2], &value = a[n - 1];
+                if (flag == L"--palette" && palette < 0) {
+                    for (int i = 0; i < int(std::size(mp::palettes)); ++i)
+                        if (value == mp::wide(mp::palettes[i]))
+                            palette = i;
+                    if (palette < 0)
+                        throw std::runtime_error("option");
+                } else if ((flag == L"--shadow-color" && !colorSet) ||
+                           (flag == L"--edge-protection" && !edgeSet)) {
+                    if (value.empty() || value.size() > 3 || value.find_first_not_of(L"0123456789") != std::wstring::npos)
+                        throw std::runtime_error("option");
+                    if (flag == L"--shadow-color") {
+                        shadows.color = std::stoi(value);
+                        colorSet = true;
+                    } else {
+                        shadows.edge = std::stoi(value);
+                        edgeSet = true;
+                    }
+                } else
+                    throw std::runtime_error("option");
+                n -= 2;
+            }
+            if (n <= outIndex || n > outIndex + 3)
+                return 1;
+            mp::BandFiles files{a[red], a[red + 1], a[red + 2], hasL ? a[2] : L""};
+            auto mode = mp::BandColor::Auto;
+            bool stretch = true;
+            if (n > outIndex + 1) {
+                const auto &option = a[outIndex + 1];
+                if (option == L"wac2")
+                    mode = mp::BandColor::Wac;
+                else if (option == L"wac2-spatial")
+                    mode = mp::BandColor::Spatial;
+                else if (option == L"direct")
+                    mode = mp::BandColor::Direct;
+                else if (option == L"auto-keep")
+                    stretch = false;
+                else if (option != L"auto")
+                    throw std::runtime_error("option");
+            }
+            float gain = 0;
+            if (n == outIndex + 3) {
+                if (mode == mp::BandColor::Auto)
+                    throw std::runtime_error("option");
+                size_t used;
+                const auto &value = a[outIndex + 2];
+                gain = std::stof(value, &used);
+                if (used != value.size() ||
+                    std::find(mp::bandGains.begin(), mp::bandGains.end(), gain) == mp::bandGains.end())
+                    throw std::runtime_error("option");
+            }
+            if (mode == mp::BandColor::Direct && (colorSet || edgeSet))
+                throw std::runtime_error("option");
+            auto composite = mp::composeBands(files, mode, gain, stretch, palette, shadows);
+            const mp::Path out(a[outIndex]);
+            mp::save(out / L"output.tif", mp::output(composite.frame, mp::Format::Tiff, 16), false);
+            mp::save(out / L"report.json", mp::Bytes(composite.report.begin(), composite.report.end()), false);
+            return 0;
+        }
         if (n > 2 && a[2] == L"@demo" &&
             (a[1] == L"--capture" || a[1] == L"--limb" || a[1] == L"--geometry" ||
              a[1] == L"--geometry-cgi" || a[1] == L"--appearance" || a[1] == L"--verify"))
             a[2] = (home / L"demo.png").wstring();
         if (n == 3 && a[1] == L"--highlights")
             return mp::checkHighlights(a[2]);
-        if ((n == 4 || n == 8) &&
+        if ((n == 4 || n == 8 || (n == 5 && a[1] == L"--appearance")) &&
             (a[1] == L"--geometry" || a[1] == L"--geometry-cgi" || a[1] == L"--appearance")) {
             mp::checkGeometry();
             mp::Album album;
             album.frames.push_back(
                 mp::loadFrame(a[2], home, [](int k) { return k != 2 && k != -1; }));
             album.useCGI = a[1] == L"--geometry-cgi";
+            if (n == 5) {
+                album.reference = mp::loadFrame(a[4], home, [](int k) { return k != 2 && k != -1; }).image;
+                album.referenceCapture = album.reference->capture;
+            }
             // Compare standards independently of display palettes.
             if (a[1] == L"--geometry")
                 album.current().edit().choosePalette(0);
@@ -141,7 +213,7 @@ static int run(const mp::Path &home, std::vector<std::wstring> a) {
                 f.capture = {a[4] == L"-" ? "" : mp::utf8(a[4]), "diagnostic", std::stod(a[5]),
                              std::stod(a[6]), std::stod(a[7])};
             }
-            if (n == 8 || album.useCGI)
+            if (n == 8 || album.useCGI || album.reference)
                 mp::calibrateGroup(album);
             const auto &m = f.image->model;
             auto bytes = mp::report(album);
@@ -323,7 +395,8 @@ static int run(const mp::Path &home, std::vector<std::wstring> a) {
         if (n >= 4 && a[1] != L"--inspect" && a[1] != L"--methods") {
             auto msg = std::string(e.what());
             try {
-                mp::save(a[3] + L".error", mp::Bytes(msg.begin(), msg.end()), false);
+                int index = a[1] == L"--lrgb" ? 6 : a[1] == L"--bands" ? 5 : 3;
+                mp::save(a.at(index) + L".error", mp::Bytes(msg.begin(), msg.end()), false);
             } catch (...) {
             }
         } else if (a.size() < 2 || (a[1] != L"--inspect" && a[1] != L"--methods")) {

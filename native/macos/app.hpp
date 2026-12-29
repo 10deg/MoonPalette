@@ -2,7 +2,7 @@
 // drawing happen on the main thread, including replies from the image worker.
 namespace mp {
 void View::timer(int type, int ms) {
-    auto &slot = type == 1 ? repaintTimer : toastTimer;
+    auto &slot = type == 1 ? repaintTimer : type == 2 ? bandTimer : toastTimer;
     [slot invalidate];
     slot = nil;
     if (ms) {
@@ -281,7 +281,8 @@ void View::captureImage() {
     return YES;
 }
 - (BOOL)openPaths:(const std::vector<mp::Path> &)files append:(BOOL)append {
-    if (_view->busy || _view->page != mp::Page::None || files.empty() || !_view->shot.empty())
+    if (_view->busy || (_view->page != mp::Page::None && _view->page != mp::Page::Bands) ||
+        files.empty() || !_view->shot.empty())
         return NO;
     try {
         _view->finishEdit(true);
@@ -295,7 +296,8 @@ void View::captureImage() {
     }
 }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-    return !_view->busy && _view->page == mp::Page::None ? NSDragOperationCopy : NSDragOperationNone;
+    return !_view->busy && (_view->page == mp::Page::None || _view->page == mp::Page::Bands)
+               ? NSDragOperationCopy : NSDragOperationNone;
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
     std::vector<mp::Path> files;
@@ -371,6 +373,7 @@ void View::captureImage() {
     _view->preferences(true);
     [_hover invalidate];
     _view->timer(1);
+    _view->timer(2);
     _view->timer(7);
     if (!_view->busy)
         return NSTerminateNow;
@@ -433,6 +436,7 @@ int window(Path home, Path file, Path capture, wstring scenario) {
     else
         [NSApp run];
     view.timer(1);
+    view.timer(2);
     view.timer(7);
     NSApp.delegate = nil;
     window.delegate = nil;

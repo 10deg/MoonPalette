@@ -168,18 +168,45 @@ Registration solveDisc(const vector<Point2f> &pixels, const vector<Point2f> &atl
 // Variable projection for cropped views. At each trial libration eliminate
 // the four linear similarity parameters before updating longitude/latitude.
 Registration solveLocal(const vector<Point2f> &pixels, const vector<Point2f> &atlas, bool mirror,
-                        const std::optional<Viewpoint> &geo, const Mat &valid, double scale) {
+                        const std::optional<Viewpoint> &geo, const Mat &valid, double scale,
+                        bool sparse) {
     int n = int(pixels.size());
-    if (n < 12)
+    const int minimum = sparse ? 5 : 9;
+    if (n < (sparse ? minimum : 12))
         return {};
     vector<Point2d> ll, pix;
     for (int i = 0; i < n; ++i) {
         ll.push_back(unproject((Point2d(atlas[i]) - atlasCenter) / atlasRadius, {}));
         pix.emplace_back(mirror ? valid.cols - 1 - pixels[i].x : pixels[i].x, pixels[i].y);
     }
+    Viewpoint view = geo.value_or(Viewpoint(0, 0, .52));
     Mat seed;
-    auto initial = estimateAffine2D(pix, atlas, seed, RANSAC, 2, 5000);
-    if (initial.empty() || countNonZero(seed) < 9 || determinant(initial.colRange(0, 2)) <= 0)
+    Mat initial;
+    if (sparse) {
+        // Seed in the observation plane, avoiding the shear of limb terrain.
+        auto trial = [&](Viewpoint sight) {
+            vector<Point2d> projected;
+            for (auto p : ll)
+                projected.push_back(project(p, sight) * atlasRadius);
+            Mat mask;
+            Mat fit = estimateAffinePartial2D(pix, projected, mask, RANSAC, 2, 5000);
+            if (!fit.empty() && (seed.empty() || countNonZero(mask) > countNonZero(seed))) {
+                initial = fit;
+                seed = mask;
+                view = sight;
+            }
+        };
+        trial(view);
+        // At the limb even a few degrees of unknown libration cause enough
+        // foreshortening to lose the seed. Refine the winning view below.
+        if (!geo)
+            for (int l : {0, -8, 8})
+                for (int b : {-7, 0, 7})
+                    if (l || b)
+                        trial({double(l), double(b), .52});
+    } else
+        initial = estimateAffine2D(pix, atlas, seed, RANSAC, 2, 5000);
+    if (initial.empty() || countNonZero(seed) < minimum || determinant(initial.colRange(0, 2)) <= 0)
         return {};
     Mat sv;
     SVD::compute(initial.colRange(0, 2), sv);
@@ -189,7 +216,6 @@ Registration solveLocal(const vector<Point2f> &pixels, const vector<Point2f> &at
     for (int i = 0; i < n; ++i)
         w[i] = seed.at<uchar>(i) != 0;
     Matx23d m;
-    Viewpoint view = geo.value_or(Viewpoint(0, 0, .52));
     auto fit = [&](Viewpoint v, Matx23d &transform) {
         vector<Point2d> r;
         Point2d u{}, t{};
@@ -253,7 +279,7 @@ Registration solveLocal(const vector<Point2f> &pixels, const vector<Point2f> &at
             w[i] = z * z;
             keep += z > 0;
         }
-        if (keep < 9)
+        if (keep < minimum)
             return {};
     }
     auto r = fit(view, m);
@@ -268,10 +294,10 @@ Registration solveLocal(const vector<Point2f> &pixels, const vector<Point2f> &at
             err.push_back(norm(r[i]));
             pts.push_back(pixels[i]);
         }
-    if (pts.size() < std::max(12., .2 * n))
+    if (pts.size() < (sparse ? double(minimum) : std::max(12., .2 * n)))
         return {};
     convexHull(pts, hull);
-    if (contourArea(hull) < .08 * countNonZero(valid))
+    if (contourArea(hull) < (sparse ? .025 : .08) * countNonZero(valid))
         return {};
     if (mirror) {
         for (int i = 0; i < 3; ++i)

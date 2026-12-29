@@ -18,6 +18,8 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #endif
 #include <thread>
+#include <future>
+#include <chrono>
 #include <map>
 #include <deque>
 #include <numeric>
@@ -362,11 +364,20 @@ static void contain(HDC dc, RECT r, const cv::Mat &img) {
 static cv::Mat thumbnail(const cv::Mat &src, int side) {
     cv::Mat dst;
     double s = std::min(1., side / double(std::max(src.cols, src.rows)));
-    cv::resize(src, dst, {}, s, s, cv::INTER_AREA);
+    cv::Size size(std::max(1, cvRound(src.cols * s)), std::max(1, cvRound(src.rows * s)));
+    cv::resize(src, dst, size, 0, 0, cv::INTER_AREA);
     return dst;
 }
 static wstring errorText(const std::exception &e) {
     std::string key = e.what();
+    if (key == "bands")
+        return L"请为 R、G、B 分别选择不同的 8 或 16 位黑白图。L 可复用其中一张。";
+    if (key == "band_match")
+        return L"通道间共同地貌不足，请检查方向、重叠范围与曝光。";
+    if (key == "band_wac")
+        return L"未通过 WAC2 月面定位或校色检验，可使用「自动处理」。";
+    if (key == "band_field")
+        return L"空间校正未通过分区检验，请改用「WAC2 全局校色」。";
     if (key == "landmarks")
         return L"未确认月面，请保留更多月面地貌，或选择仅后期。";
     if (key == "atlas" || key == "file")
@@ -385,6 +396,8 @@ static wstring errorText(const std::exception &e) {
 }
 enum class Page {
     None,
+    Crop,
+    Bands,
     Export,
     Setup,
     Observation,
@@ -402,11 +415,26 @@ struct View {
 #else
     __weak NSView *win = nil;
     NSTextField *editBox = nil;
-    NSTimer *repaintTimer = nil, *toastTimer = nil;
+    NSTimer *repaintTimer = nil, *toastTimer = nil, *bandTimer = nil;
     void captureImage();
 #endif
     HDC dc{};
     Path data, shot, storage, opening;
+    BandFiles bandFiles;
+    vector<Path> bandPool;
+    bool bandStretch = true;
+    std::optional<BandComposite> bandProof;
+    BandColor bandMode = BandColor::Auto;
+    int bandStrength = defaultBandGain(BandColor::Auto);
+    BandShadows bandShadows;
+    bool bandPreviewDirty = false;
+    std::future<BandComposite> bandRender;
+    std::weak_ptr<BandCache> renderingCache;
+    BandShadows renderingShadows;
+    Action afterBandRender;
+    std::optional<Controls> bandLook;
+    int bandZoom = 0;
+    cv::Point2f bandCenter{.5f, .5f};
     Album doc;
     std::deque<Album> past, future;
     Frame &f() { return doc.current(); }
@@ -415,7 +443,7 @@ struct View {
     int w = 1536, h = 940, left = 866, columns = 2, viewBottom = 940, pixelW = 1536, pixelH = 940;
     int activeWheel = 1;
     bool orientTray = false;
-    int centerY() const { return viewBottom - (left < 530 ? 86 : 45); }
+    int centerY() const { return viewBottom - (left < 550 ? 86 : 45); }
     int imageBottom() const { return centerY() - (orientTray ? 112 : 0); }
     int midY() const { return (43 + imageBottom()) / 2; }
     int dialogScroll = 0, dialogMax = 0;
@@ -459,6 +487,7 @@ struct View {
     std::thread worker;
     struct Result {
         Album album;
+        std::optional<BandComposite> proof;
         wstring error, toast;
         bool load = false, cancel = false;
     };
@@ -499,6 +528,8 @@ struct View {
     void tick(int type) {
         if (type == 1 && dirty)
             refresh();
+        if (type == 2)
+            checkBandRender();
         if (type == 7) {
             message.clear();
             redraw();
@@ -517,6 +548,22 @@ struct View {
             past.pop_front();
         future.clear();
     }
+    void installAlbum(Album next) {
+        if (loaded() && (next.hasComposite() || doc.hasComposite()))
+            remember();
+        else {
+            past.clear();
+            future.clear();
+        }
+        doc = std::move(next);
+        thumbs.clear();
+        viewMode = 0;
+        tray = doc.frames.size() > 1;
+        scroll[0] = scroll[1] = 0;
+        film = doc.index;
+        fit();
+        refresh(true);
+    }
     void history(bool back) {
         auto &src = back ? past : future;
         auto &dst = back ? future : past;
@@ -525,6 +572,13 @@ struct View {
         dst.push_back(doc);
         doc = std::move(src.back());
         src.pop_back();
+        if (doc.frames.size() != dst.back().frames.size() ||
+            doc.current().image != dst.back().current().image) {
+            film = doc.index;
+            tray = doc.frames.size() > 1;
+            thumbs.clear();
+            fit();
+        }
         refresh(true);
     }
     void fit() {
@@ -618,6 +672,12 @@ struct View {
             change([&] { f().select(k); });
     }
     void remove(int index) {
+        if (doc.frames.size() > 1 && doc.hasComposite())
+            remember();
+        else {
+            past.clear();
+            future.clear();
+        }
         if (doc.index > index)
             --doc.index;
         doc.frames.erase(doc.frames.begin() + index);
@@ -628,8 +688,6 @@ struct View {
         else if (doc.pin > index)
             --doc.pin;
         doc.index = std::max(0, std::min(doc.index, int(doc.frames.size()) - 1));
-        past.clear();
-        future.clear();
         thumbs.clear();
         calibrateGroup(doc);
         fit();
@@ -856,13 +914,19 @@ struct View {
                 label(box(end + numberWidth + 5, r.top, 17, height(r)), suffix, muted, 11);
             return;
         }
+        // Sliders in a modal form edit its inputs, not the open photograph.
+        const bool document = page == Page::None;
         auto apply = [=](float v) {
             float k = std::pow(10.f, float(decimals));
             set(std::round(std::clamp(v, low, high) * k) / k);
-            update();
+            if (document)
+                update();
+            else
+                redraw();
         };
         hit(box(x - 7, cy - 12, len + 14, 24), [=] {
-            remember();
+            if (document)
+                remember();
             drag = [=](int px, int) { apply(low + (high - low) * unit(float(px - x) / len)); };
             drag(mx, my);
         }, L"双击复位至 " + num(normal, decimals) + suffix, [=] { apply(normal); });
@@ -870,7 +934,8 @@ struct View {
             float v = std::stof(s);
             if (!std::isfinite(v))
                 return;
-            remember();
+            if (document)
+                remember();
             apply(v);
         });
         if (!suffix.empty())
@@ -1037,7 +1102,7 @@ struct View {
             }
             if (id == 2) {
                 c().stretch = !f().post;
-                c().resetLight();
+                c().resetAppearance();
                 c().automatic = true;
                 c().sigma = 2.5;
                 c().saturation = f().post ? 1 : 6;
@@ -1154,18 +1219,49 @@ struct View {
                 if (c().invert < 2 && c().stretch && f().count()) {
                     label(box(l, y, sw - 40, 28), L"自适应月面明度");
                     if (moonMedian >= 0)
-                        label(box(r - 132, y, 89, 28), L"月面中值 " + num(moonMedian),
+                        label(box(r - 132, y, 89, 28), L"月面中值 " + num(lightIndex(moonMedian)),
                               muted, 12, 400, DT_RIGHT);
                     toggle(r - 31, y + 4, c().moonBalance,
                            [this] { change([&] { c().moonBalance = !c().moonBalance; }); });
                     y += 28;
                     if (c().moonBalance) {
-                        slide(box(l, y, sw, 31), L"明度基准", c().moonTarget - lightOffset,
-                              110 - lightOffset, 150 - lightOffset, 0,
+                        slide(box(l, y, sw, 31), L"明度基准", lightIndex(c().moonTarget),
+                              lightIndex(110), lightIndex(150), 0,
                               [this](float v) { c().moonTarget = cvRound(v) + lightOffset; },
                               rail, rail, 75, 51, L"", true, 100);
                         y += 31;
                     }
+                }
+                if (c().invert < 2 && f().count() && !doc.useCGI && !f().image->eclipse) {
+                    const auto response = f().modelAt(f().active).responseFor(c(), false);
+                    label(box(l, y, sw - 40, 28), L"自适应彩度");
+                    if (c().autoColor)
+                        label(box(r - 151, y, 108, 28),
+                              response.crescent && response.crescent->external &&
+                                      !response.crescent->residual.empty() ? L"月牙 · 参考图"
+                              : response.crescent ? L"月牙校色"
+                              : response.colored() ? L"已有彩色"
+                              : response.localGain > 1 ? L"局部增强" : L"常规",
+                              muted, 12, 400, DT_RIGHT);
+                    toggle(r - 31, y + 4, c().autoColor,
+                           [this] { change([&] {
+                               c().autoColor = !c().autoColor;
+                               c().terrainColor = c().phaseColor = true;
+                           }); });
+                    y += 28;
+                }
+                const auto &optics = f().modelAt(f().active).aberration;
+                if (c().invert < 2 && optics.radius > 0) {
+                    label(box(l, y, sw - 40, 28), L"色差修正");
+                    if (c().aberration)
+                        label(box(r - 151, y, 108, 28),
+                              !c().align ? L"需通道对齐" : !optics.active() ? L"未检出"
+                              : !optics.bands[0].active() ? L"蓝通道"
+                              : !optics.bands[1].active() ? L"红通道" : L"红蓝通道",
+                              muted, 12, 400, DT_RIGHT);
+                    toggle(r - 31, y + 4, c().aberration,
+                           [this] { change([&] { c().aberration = !c().aberration; }); });
+                    y += 28;
                 }
             }
             row(L"饱和度增益", c().saturation, 0, 12, 1, RGB(120, 142, 160), RGB(247, 213, 143), 75, 51,
@@ -1179,14 +1275,11 @@ struct View {
                 toggle(r - 31, y + 3, c().automatic,
                        [this] { change([&] { c().automatic = !c().automatic; }); });
                 y += 28;
-                auto &im = *f().image;
-                auto &model = f().active && f().active <= int(im.models.size())
-                                  ? im.models[f().active - 1]
-                                  : im.model;
+                const auto &model = f().modelAt(f().active);
                 int count = hits.size();
                 slide(
                     box(l, y, sw, 31), L"色度平滑",
-                    c().automatic ? std::min(36.f, c().sigma * model.smoothing) : c().sigma, 0, 12, 1,
+                    model.chromaSigma(c(), f().post), 0, 12, 1,
                     [this](float v) { c().sigma = v; }, rail, rail, 75, 51, L"px", !c().automatic, 2.5f);
                 if (c().automatic) {
                     hits.resize(count);
@@ -1475,7 +1568,7 @@ struct View {
         tool(box(w - 66, 6, 29, 30), Reset, L"重置当前调整", [this] {
             change([&] {
                 c() = Controls{};
-                c().resetLight();
+                c().resetAppearance();
                 f().resetPalette();
                 c().automatic = true;
                 c().defringe = !f().post;
@@ -1675,6 +1768,221 @@ struct View {
         zoom = next;
         redraw();
     }
+    cv::Size cropCanvas;
+    cv::Rect cropBox;
+    int cropAspect = 0;
+    cv::Size cropRatio() const {
+        const cv::Size ratios[] = {{0, 0}, {1, 1}, {4, 3}, {3, 4}, {16, 9}};
+        return ratios[cropAspect];
+    }
+    void beginCrop() {
+        if (!loaded() || busy || page != Page::None)
+            return;
+        auto transform = plan(f());
+        cv::Size src = f().image->raw.size();
+        cropCanvas = transform.canvas(src);
+        cropBox = transform.region(src);
+        cropAspect = 0;
+        transform.crop = fullCrop;
+        // Always work on the original oriented canvas, including previously
+        // hidden pixels. Moving the handles does not develop the image again.
+        auto image = transform.apply(develop(f(), false));
+        closeDialog();
+        combination = std::move(image);
+        page = Page::Crop;
+        dialogMax = dialogScroll = 0;
+        message.clear();
+        space = false;
+        redraw();
+    }
+    void finishCrop() {
+        auto area = cropFraction(cropBox, cropCanvas);
+        closeDialog();
+        orientTray = false;
+        if (area != f().crop)
+            change([&] { f().crop = area; });
+        fit();
+    }
+    void moveCrop(int x, int y) {
+        cropBox.x = std::clamp(x, 0, cropCanvas.width - cropBox.width);
+        cropBox.y = std::clamp(y, 0, cropCanvas.height - cropBox.height);
+        redraw();
+    }
+    void setCropAspect(int k) {
+        cropAspect = k;
+        if (k) {
+            auto ratio = cropRatio();
+            int n = std::max(1, std::min(cropBox.width / ratio.width, cropBox.height / ratio.height));
+            auto old = cropBox;
+            cropBox.width = n * ratio.width;
+            cropBox.height = n * ratio.height;
+            moveCrop(old.x + (old.width - cropBox.width) / 2, old.y + (old.height - cropBox.height) / 2);
+        }
+        redraw();
+    }
+    RECT cropImageRect() const {
+        double scale = std::min(double(w - 44) / cropCanvas.width, double(h - 148) / cropCanvas.height);
+        int ww = std::max(1, cvRound(cropCanvas.width * scale));
+        int hh = std::max(1, cvRound(cropCanvas.height * scale));
+        return box((w - ww) / 2, 60 + (h - 136 - hh) / 2, ww, hh);
+    }
+    RECT cropScreenRect(RECT photo) const {
+        double sx = double(width(photo)) / cropCanvas.width;
+        double sy = double(height(photo)) / cropCanvas.height;
+        return {photo.left + cvRound(cropBox.x * sx), photo.top + cvRound(cropBox.y * sy),
+                photo.left + cvRound(cropBox.br().x * sx), photo.top + cvRound(cropBox.br().y * sy)};
+    }
+    void grabCrop(RECT photo, RECT selection) {
+        auto axis = [](int pos, int a, int b) {
+            if (std::min(std::abs(pos - a), std::abs(pos - b)) > 9)
+                return 0;
+            return std::abs(pos - a) < std::abs(pos - b) ? -1 : 1;
+        };
+        bool nearSelection = mx >= selection.left - 9 && mx <= selection.right + 9 &&
+                             my >= selection.top - 9 && my <= selection.bottom + 9;
+        int hx = nearSelection ? axis(mx, selection.left, selection.right) : 0;
+        int hy = nearSelection ? axis(my, selection.top, selection.bottom) : 0;
+        bool move = !hx && !hy && inside(selection, mx, my) && cropBox.size() != cropCanvas;
+        bool draw = !move && !hx && !hy;
+        int ox = mx, oy = my;
+        double sx = double(cropCanvas.width) / width(photo), sy = double(cropCanvas.height) / height(photo);
+        auto old = cropBox;
+        int ax = draw ? std::clamp(cvRound((ox - photo.left) * sx), 0, cropCanvas.width)
+                      : hx < 0 ? old.br().x : old.x;
+        int ay = draw ? std::clamp(cvRound((oy - photo.top) * sy), 0, cropCanvas.height)
+                      : hy < 0 ? old.br().y : old.y;
+        drag = [=](int x, int y) {
+            int dx = cvRound((x - ox) * sx), dy = cvRound((y - oy) * sy);
+            if (move) {
+                moveCrop(old.x + dx, old.y + dy);
+                return;
+            }
+            int ix = draw ? (dx < 0 ? -1 : 1) : hx;
+            int iy = draw ? (dy < 0 ? -1 : 1) : hy;
+            int maxW = ix < 0 ? ax : ix > 0 ? cropCanvas.width - ax : cropCanvas.width;
+            int maxH = iy < 0 ? ay : iy > 0 ? cropCanvas.height - ay : cropCanvas.height;
+            if (maxW < 1 || maxH < 1)
+                return;
+            int ww = std::clamp(draw ? std::abs(dx) : old.width + ix * dx, 1, maxW);
+            int hh = std::clamp(draw ? std::abs(dy) : old.height + iy * dy, 1, maxH);
+            if (cropAspect) {
+                auto ratio = cropRatio();
+                int limit = std::min(maxW / ratio.width, maxH / ratio.height);
+                if (!limit)
+                    return;
+                double n = !iy ? double(ww) / ratio.width : !ix ? double(hh) / ratio.height
+                    : double(ww * ratio.width + hh * ratio.height) /
+                      (ratio.width * ratio.width + ratio.height * ratio.height);
+                int k = std::clamp(cvRound(n), 1, limit);
+                ww = k * ratio.width;
+                hh = k * ratio.height;
+            }
+            cropBox = cv::Rect(0, 0, ww, hh);
+            moveCrop(ix < 0 ? ax - ww : ix ? ax : old.x + (old.width - ww) / 2,
+                     iy < 0 ? ay - hh : iy ? ay : old.y + (old.height - hh) / 2);
+        };
+    }
+    void cropPage() {
+        rect(dc, box(0, 0, w, h), RGB(11, 13, 16));
+        auto photo = cropImageRect(), sel = cropScreenRect(photo);
+        card(dc, box(photo.left - 1, photo.top - 1, width(photo) + 2, height(photo) + 2), black, rail, 0);
+        bitmap(dc, photo, combination);
+#ifdef _WIN32
+        {
+            Gdiplus::Graphics g(dc);
+            Gdiplus::SolidBrush dim(paintColor(black, 157));
+            g.FillRectangle(&dim, physical(photo.left), physical(photo.top),
+                            physical(width(photo)), physical(height(photo)));
+        }
+#else
+        CGContextSetRGBFillColor(dc, 0, 0, 0, .62);
+        CGContextFillRect(dc, bounds(photo));
+#endif
+        SaveDC(dc);
+        clipTo(dc, sel.left, sel.top, sel.right, sel.bottom);
+        bitmap(dc, photo, combination);
+        RestoreDC(dc, -1);
+        int l = sel.left, r = sel.right, t = sel.top, b = sel.bottom;
+        if (width(sel) > 75 && height(sel) > 75) {
+            for (int i : {1, 2}) {
+                int x = l + i * (r - l) / 3, y = t + i * (b - t) / 3;
+                stroke(dc, x, t, x, b, RGB(105, 117, 131));
+                stroke(dc, l, y, r, y, RGB(105, 117, 131));
+            }
+        }
+        for (int y : {t, b}) {
+            stroke(dc, l, y, r, y, blue);
+            rect(dc, box((l + r) / 2 - 9, y - 2, 18, 4), ink, 2);
+        }
+        for (int x : {l, r}) {
+            stroke(dc, x, t, x, b, blue);
+            rect(dc, box(x - 2, (t + b) / 2 - 9, 4, 18), ink, 2);
+            for (int y : {t, b})
+                card(dc, box(x - 5, y - 5, 11, 11), ink, checkedBorder, 3);
+        }
+        hit(box(photo.left - 9, photo.top - 9, width(photo) + 18, height(photo) + 18),
+            [=] { grabCrop(photo, sel); });
+        rect(dc, box(0, 0, w, 48), body);
+        label(box(20, 0, 68, 48), L"裁剪", ink, 16, 600);
+        label(box(88, 0, w - 300, 48),
+              w < 940 ? L"拖动边角调整范围，拖动框内移动位置。" :
+                        L"拖动边角调整范围，拖动框内移动位置。方向键微调，按住 Shift 每次移动 10 像素。",
+              muted, 13);
+        label(box(w - 209, 0, 188, 48), num(cropBox.width) + L" × " + num(cropBox.height) + L" px",
+              blue, 14, 600, DT_RIGHT);
+        rect(dc, box(0, h - 65, w, 65), body);
+        int x = (w - 680) / 2, y = h - 50;
+        tabs(box(x, y, 232, 35), {L"自由", L"1:1", L"4:3", L"3:4", L"16:9"}, cropAspect,
+             [this](int i) { setCropAspect(i); });
+        auto suggest = [this](bool trimCorners) {
+            cropAspect = 0;
+            cropBox = suggestedCrop(f(), trimCorners);
+            redraw();
+        };
+        button(box(x + 240, y, 85, 35), L"自动裁剪", [=] { suggest(false); }, 4);
+        button(box(x + 331, y, 72, 35), L"去黑角", [=] { suggest(true); });
+        button(box(x + 409, y, 96, 35), L"完整画布", [this] {
+            cropAspect = 0;
+            cropBox = cv::Rect({}, cropCanvas);
+            redraw();
+        }, 3, Reset);
+        button(box(x + 513, y, 60, 35), L"取消", [this] { closeDialog(); });
+        button(box(x + 580, y, 100, 35), L"应用裁剪", [this] { finishCrop(); }, 2);
+    }
+    static void applyRotationCrop(Frame &frame) {
+        auto view = plan(frame);
+        frame.crop = fullCrop;
+        if (frame.orient || std::min(std::abs(view.matrix(0, 0)), std::abs(view.matrix(0, 1))) > 1.e-10)
+            frame.crop = cropFraction(suggestedCrop(frame), view.canvas(frame.image->raw.size()));
+    }
+    void frameAfterRotation() {
+        applyRotationCrop(f());
+        rotationDirty = true;
+        fit();
+    }
+    // A mirror or a quarter turn only permutes the edges of a finished crop.
+    void turnImage(int which) {
+        auto &frame = f();
+        auto old = plan(frame).matrix;
+        if (which <= 2)
+            frame.rotation = std::remainder(frame.rotation + (which == 1 ? -90.f : 90.f), 360.f);
+        else if (which == 3)
+            frame.flipX = !frame.flipX;
+        else
+            frame.flipY = !frame.flipY;
+        if (frame.crop == fullCrop)
+            return;
+        auto transform = plan(frame).matrix * old.t();
+        auto area = frame.crop;
+        auto edge = [&](int i) {
+            bool row = std::abs(transform(i, 1)) > .5;
+            double len = row ? area.height : area.width;
+            double start = row ? area.y : area.x;
+            return std::make_pair(transform(i, row) < 0 ? std::max(0., 1 - start - len) : start, len);
+        };
+        auto x = edge(0), y = edge(1);
+        frame.crop = {x.first, y.first, x.second, y.second};
+    }
     void orientationPanel() {
         int x = left / 2 - 177, y = centerY() - 112;
         auto bounds = box(x, y, 354, 107);
@@ -1702,20 +2010,26 @@ struct View {
                     say(L"定向需要可辨认的月面地貌");
                     return;
                 }
-                change([&] { f().orient = i; });
-                fit();
+                change([&] {
+                    f().orient = i;
+                    frameAfterRotation();
+                });
             });
         }
         slide(
             box(x + 10, y + 68, 300, 31), L"旋转", f().rotation, -180, 180, 3,
             [this](float v) {
                 f().rotation = v;
+                f().crop = fullCrop;
                 rotationDirty = true;
+                if (drag)
+                    release = [this] { frameAfterRotation(); refresh(true); };
+                else
+                    frameAfterRotation();
             },
             rail, rail, 31, 70, L"°");
         tool(box(x + 318, y + 69, 25, 27), Reset, L"复位旋转", [this] {
-            change([&] { f().rotation = 0; });
-            fit();
+            change([&] { f().rotation = 0; frameAfterRotation(); });
         });
     }
     bool rotationDirty = false;
@@ -1761,6 +2075,8 @@ struct View {
             if (frame.active && showMask && !source) {
                 for (int j = 0; j < frame.count(); j++) {
                     auto p = plan(frame).map(frame.centers[j], frame.labels.size());
+                    if (p.x < 0 || p.y < 0 || p.x >= after.cols || p.y >= after.rows)
+                        continue;
                     int x = dst.left + cvRound(p.x * width(dst) / after.cols),
                         y = dst.top + cvRound(p.y * height(dst) / after.rows);
                     auto r = box(x - 14, y - 14, 29, 29);
@@ -1805,8 +2121,8 @@ struct View {
             redraw();
         });
         {
-            int x = left / 2 - 75, y = centerY();
-            card(dc, box(x, y, 149, 36), bg);
+            int x = left / 2 - 92, y = centerY();
+            card(dc, box(x, y, 184, 36), bg);
             int symbols[] = {frame.orient ? North + frame.orient - 1 : Compass, Left90, Right90, FlipX,
                              FlipY};
             const wchar_t *names[] = {L"自动定向", L"左转 90°", L"右转 90°", L"水平镜像", L"垂直镜像"};
@@ -1819,35 +2135,41 @@ struct View {
                             fit();
                             return;
                         }
-                        change([&] {
-                            if (j <= 2)
-                                f().rotation =
-                                    std::remainder(f().rotation + (j == 1 ? -90.f : 90.f), 360.f);
-                            else if (j == 3)
-                                f().flipX = !f().flipX;
-                            else
-                                f().flipY = !f().flipY;
-                        });
+                        change([&] { turnImage(j); });
                         fit();
                     },
                     (j == 3 && frame.flipX) || (j == 4 && frame.flipY) ||
                         (!j && (frame.orient || orientTray)));
+            rect(dc, box(x + 147, y + 8, 1, 20), line);
+            auto area = box(x + 152, y + 4, 28, 28);
+            bool cropped = frame.crop != fullCrop;
+            if (cropped)
+                card(dc, area, accent, checkedBorder, 4);
+            else if (inside(area, mx, my))
+                rect(dc, area, hoverFill, 4);
+            auto tint = cropped ? checked : ink;
+            int u = area.left + 6, v = area.top + 7;
+            stroke(dc, u + 3, v - 1, u + 3, v + 11, tint, 2);
+            stroke(dc, u + 3, v + 11, u + 15, v + 11, tint, 2);
+            stroke(dc, u, v + 3, u + 11, v + 3, tint, 2);
+            stroke(dc, u + 11, v + 3, u + 11, v + 15, tint, 2);
+            hit(area, [this] { beginCrop(); }, L"裁剪或恢复完整画布 · C");
         }
         if (orientTray)
             orientationPanel();
-        card(dc, box(left - 114, y, 104, 36), bg);
+        card(dc, box(left - 80, y, 70, 36), bg);
         bool comparing = viewMode >= 2;
         bool original = comparing ? lastSingle == 1 : space || viewMode == 1;
-        RECT single = box(left - 110, y + 4, 64, 28);
+        RECT single = box(left - 76, y + 4, 30, 28);
         if (!comparing)
             card(dc, single, accent, checkedBorder, 4);
         else if (inside(single, mx, my))
             rect(dc, single, hoverFill, 4);
-        COLORREF tint = original ? ink : RGB(136, 224, 191);
-        icon(box(single.left + 5, single.top, 20, 28), Picture, tint);
-        label(box(single.left + 29, single.top, 32, 28), original ? L"原图" : L"效果", tint);
+        icon(single, original ? Picture : Spark, original ? ink : RGB(136, 224, 191));
         hit(single, [this] { selectView(viewMode >= 2 ? lastSingle : 1 - viewMode); },
-            comparing ? L"返回单图" : viewMode == 1 ? L"查看处理效果" : L"查看原图 · 按住空格临时对照");
+            comparing ? (original ? L"返回原图" : L"返回处理效果")
+                      : viewMode == 1 ? L"当前为原图 · 点击查看处理效果"
+                                      : L"点击查看原图 · 按住空格临时对照");
         tool(box(left - 44, y + 4, 30, 28),
              viewMode == 2 ? Split : viewMode == 4 ? Stacked : Compare,
              L"切换对比方式 · 右键展开菜单",
@@ -1861,9 +2183,10 @@ struct View {
         rect(dc, box(0, viewBottom, left, h - viewBottom), band);
         rect(dc, box(0, viewBottom, left, 1), line);
         const auto &im = *f().image;
+        auto outputSize = plan(f()).size(im.raw.size());
         wstring status = num(doc.index + 1) + L" / " + num(doc.frames.size()) + L"    ·    " +
-                         num(im.raw.cols) + L" × " + num(im.raw.rows) + L"    ·    " +
-                         num(im.bits) + L" 位    ·    " + im.path.filename().wstring();
+                         num(outputSize.width) + L" × " + num(outputSize.height) + L"    ·    " +
+                         num(im.bits) + L" 位    ·    " + im.name().wstring();
         label(box(10, h - 33, left - 88, 27), status, muted, 12);
         button(box(left - 69, h - 33, 60, 27), L"追加", [this] { choose(true); }, 5, Plus);
         int fitCount = std::max(1, (left - 61) / 162);
@@ -1890,7 +2213,7 @@ struct View {
             if (thumbs[i].empty())
                 thumbs[i] = thumbnail(fr.image->originalView(), 158);
             contain(dc, box(x + 2, top + 2, 152, 54), thumbs[i]);
-            label(box(x + 7, top + 56, 121, 22), fr.image->path.filename().wstring(), ink, 12);
+            label(box(x + 7, top + 56, 121, 22), fr.image->name().wstring(), ink, 12);
             if (doc.frames.size() > 1)
                 tool(
                     box(x + 3, top + 3, 24, 24), Flag, L"设为参考图",
@@ -1931,14 +2254,14 @@ struct View {
         const bool automatic = !f().post, add = left >= 640;
         const bool joint = automatic && doc.frames.size() > 1 && left >= 1020;
         const int space = left - (joint ? 113 + gap : 0);
-        const int modeW = compact ? 90 : 139;
+        const int modeW = compact ? 94 : 139;
         const int setupW = space >= 754 ? 86 : iconW, geoW = space >= 860 ? 110 : iconW;
         const int histWidth = space >= 918 ? 72 : iconW, saveW = space >= 682 ? 84 : iconW + 8;
         int right = left - (tiny ? 3 : 8) - saveW - 3 * (iconW + gap) - histWidth - gap;
         int room = right - x - 2 * gap - modeW - (add ? iconW + 1 + 2 * gap : 0) -
                    (joint ? 113 + gap : 0) - (automatic ? setupW + geoW + 2 * gap : 0);
         room = std::clamp(room, 29, 260);
-        auto name = f().image->path.filename().wstring();
+        auto name = f().image->name().wstring();
 #ifdef _WIN32
         auto old = SelectObject(dc, interfaceFont(dc, 13));
         auto measure = [&](const wstring &s) {
@@ -1974,7 +2297,7 @@ struct View {
             auto sep = take(1);
             rect(dc, box(sep.left, 11, 1, 20), line);
         }
-        tabs(take(modeW), {compact ? L"自动" : L"自动校色", compact ? L"后期" : L"仅后期"},
+        tabs(take(modeW), {compact ? L"自动" : L"自动校色", L"仅后期"},
              f().post ? 1 : 0, [this](int k) {
                  if (bool(k) != f().post)
                      change([&] {
@@ -2145,13 +2468,15 @@ struct View {
                 say(L"扩展名与所选格式不符");
                 return {};
             }
-            std::error_code ec;
-            for (auto &frame : doc.frames)
-                if (std::filesystem::equivalent(first, frame.image->path, ec)) {
+            auto source = [&](const Path &p) { return sameBand(first, p); };
+            for (const auto &frame : doc.frames) {
+                const auto &im = *frame.image;
+                if (source(im.path) || std::any_of(im.bandSources.begin(), im.bandSources.end(), source)) {
                     say(L"请另存文件，不能覆盖原片。");
                     return {};
                 }
-            if (doc.reference && std::filesystem::equivalent(first, doc.reference->path, ec)) {
+            }
+            if (doc.reference && source(doc.reference->path)) {
                 say(L"不能覆盖参考图。");
                 return {};
             }
@@ -2160,6 +2485,10 @@ struct View {
     }
     void closeDialog() {
         page = Page::None;
+        bandPreviewDirty = false;
+        afterBandRender = {};
+        bandProof.reset();
+        bandLook.reset();
         menuItems.clear();
         samples.clear();
         combination.release();
@@ -2199,10 +2528,11 @@ struct View {
         }
         wake.notify_one();
     }
-    void task(wstring progress, std::function<void(Result &)> work) {
+    void task(wstring progress, std::function<void(Result &)> work, bool keepDialog = false) {
         if (busy)
             return;
-        closeDialog();
+        if (!keepDialog)
+            closeDialog();
         busy = true;
         message = progress;
         timer(7);
@@ -2267,17 +2597,12 @@ struct View {
             return;
         }
         message.clear();
+        if (job->proof) {
+            showBandPalette(std::move(*job->proof));
+            return;
+        }
         if (job->load) {
-            past.clear();
-            future.clear();
-            doc = std::move(job->album);
-            thumbs.clear();
-            viewMode = 0;
-            tray = doc.frames.size() > 1;
-            scroll[0] = scroll[1] = 0;
-            film = doc.index;
-            fit();
-            refresh(true);
+            installAlbum(std::move(job->album));
             if (!doc.diagnosis.empty())
                 job->toast = wide(doc.diagnosis);
             if (f().image->eclipse == 1)
@@ -2293,7 +2618,7 @@ struct View {
                 for (int i = 4; i < 9; i++)
                     folded[i] = true;
             if (scenario == L"append") {
-                if (doc.frames.size() == 1 && f().image->path.filename() != L"demo.png") {
+                if (doc.frames.size() == 1 && f().image->path != data / L"demo.png") {
                     import({f().image->path, data / L"demo.png"}, true);
                     return;
                 }
@@ -2304,12 +2629,48 @@ struct View {
             }
             if (scenario == L"about")
                 dialog(Page::About);
+            if (scenario == L"bands" || scenario == L"bands-assigned") {
+                dialog(Page::Bands);
+                if (scenario == L"bands-assigned") {
+                    import({L"moon_UV.tif", L"moon_IR850.tif", L"moon_L.tif", L"moon_G.tif"});
+                    if (bandFiles != BandFiles{} || bandPool.size() != 4)
+                        throw std::runtime_error("band roles");
+                    for (int i = 0; i < 4; ++i)
+                        setBand(i, bandPool[std::array<int, 4>{1, 3, 0, 2}[i]]);
+                    if (bandFiles != BandFiles{L"moon_IR850.tif", L"moon_G.tif", L"moon_UV.tif", L"moon_L.tif"})
+                        throw std::runtime_error("band assignment");
+                    setBand(3, bandPool[1]);
+                    if (bandFiles[3] != bandFiles[0])
+                        throw std::runtime_error("shared luminance");
+                    setBand(3, bandPool[2]);
+                }
+            }
             if (scenario == L"negative") {
                 c().invert = 3;
                 refresh(true);
             }
             if (scenario == L"gallery")
                 dialog(Page::Gallery);
+            if (scenario == L"bands-live") {
+                // Explicit synthetic fixture from check_lrgb_shadows. Its
+                // output.tif is the independent, uncached reference.
+                const auto dir = f().image->path.parent_path();
+                bandFiles = {dir / "R.tif", dir / "G.tif", dir / "B.tif", dir / "L.tif"};
+                bandStretch = false;
+                bandShadows = {150, 100};
+                prepareBands();
+                return;
+            }
+            if (scenario == L"bands-palette" || scenario == L"bands-editor" || scenario == L"bands-home") {
+                // The offline fixture is the neutral JPEG/TIFF proof supplied
+                // by the caller. Keep the open document as a separate control.
+                cv::Mat bgr;
+                cv::cvtColor(f().image->raw, bgr, cv::COLOR_RGB2BGR);
+                auto frame = bandPaletteFrame(std::move(bgr), classicPalette);
+                bandFiles = {L"first.tif", L"second.tif", L"third.tif", L"fourth.tif"};
+                prepareBandWorkspace(frame, bandFiles);
+                showBandPalette({std::move(frame), {}, BandColor::Spatial, true});
+            }
             if (scenario == L"edge")
                 dialog(Page::Edge);
             if (scenario == L"observation")
@@ -2324,14 +2685,222 @@ struct View {
                 orientTray = true;
             if (scenario == L"north" || scenario == L"orient" || scenario.rfind(L"dpi", 0) == 0) {
                 f().orient = 1;
+                frameAfterRotation();
                 refresh(true);
             }
         }
         redraw();
     }
+    static bool sameBand(const Path &a, const Path &b) {
+        std::error_code ec;
+        return !a.empty() && !b.empty() && (a == b || std::filesystem::equivalent(a, b, ec));
+    }
+    void importBands(const vector<Path> &files) {
+        // Dropping files here adds candidates only. Channel assignments are
+        // made exclusively by an explicit choice in a destination row.
+        for (const auto &p : files) {
+            if (std::none_of(bandPool.begin(), bandPool.end(),
+                             [&](const Path &q) { return sameBand(p, q); })) {
+                if (bandPool.size() >= 12) {
+                    say(L"候选列表最多 12 张，请清空后再添加。");
+                    return;
+                }
+                bandPool.push_back(p);
+            }
+        }
+        message.clear();
+        redraw();
+    }
+    void setBand(int index, const Path &file) {
+        for (int j = 0; index < 3 && j < 3; ++j)
+            if (j != index && sameBand(file, bandFiles[j])) {
+                say(L"R、G、B 需使用不同原片。L 可复用其中一张。");
+                return;
+            }
+        if (bandFiles[index] != file)
+            resetBandView();
+        bandFiles[index] = file;
+        message.clear();
+        redraw();
+    }
+    void resetBandView() {
+        bandLook.reset();
+        bandShadows = {};
+        bandZoom = 0;
+        bandCenter = {.5f, .5f};
+    }
+    void revisitBands() {
+        // Revisiting the inputs releases the old master and its live cache.
+        auto look = draft.current().edit();
+        dialog(Page::Bands);
+        bandLook = std::move(look);
+    }
+    void prepareBands() {
+        if (bandFiles[0].empty() || bandFiles[1].empty() || bandFiles[2].empty()) {
+            say(L"请手动指定 R、G、B 各一张原片。L 可留空。");
+            return;
+        }
+        const auto files = bandFiles;
+        const auto mode = bandMode;
+        const float gain = mode == BandColor::Auto ? 0 : bandGains[bandStrength];
+        const bool stretch = mode == BandColor::Auto && bandStretch;
+        const auto shadows = mode == BandColor::Direct ? BandShadows{} : bandShadows;
+        task(L"正在对齐、修正色差并生成配色预览…", [=](Result &result) {
+            result.proof = composeBands(files, mode, gain, stretch, -1, shadows, true);
+            prepareBandWorkspace(result.proof->frame, files);
+            result.proof->frame.image->bandReport = result.proof->report;
+        }, true);
+    }
+    void showBandPalette(BandComposite proof) {
+        auto look = std::move(bandLook);
+        closeDialog();
+        bandProof = std::move(proof);
+        bandShadows = bandProof->shadows;
+        draft.frames.push_back(bandProof->frame);
+        if (look)
+            draft.current().edit() = *look;
+        page = Page::Gallery;
+        dialogScroll = lookScroll = 0;
+        lookChoice = -1;
+        gallery(0);
+    }
+    bool bandPending() const {
+        return bandProof && bandProof->cache && !(bandShadows == bandProof->shadows);
+    }
+    void updateBandPreview(bool tiles) {
+        if (!bandPreviewDirty || !bandProof)
+            return;
+        bandPreviewDirty = false;
+        auto &fr = draft.current();
+        fr.image = bandProof->frame.image;
+        if (bandPending()) {
+            // The draft shares the immutable master. Replace only its working
+            // preview, never the source used by the editor or an export.
+            fr.image = std::make_shared<Image>(*fr.image);
+            fr.image->preview = previewBandShadows(*bandProof, bandShadows);
+        }
+        if (tiles)
+            gallery(tab);
+        else
+            combination = plan(fr).apply(develop(fr, false));
+    }
+    void startBandRender() {
+        if (!bandPending() || bandRender.valid() || drag)
+            return;
+        renderingCache = bandProof->cache;
+        renderingShadows = bandShadows;
+        try {
+            bandRender = std::async(std::launch::async, renderBandShadows, *bandProof, bandShadows);
+            timer(2, 24);
+        } catch (...) {
+            restoreBandMaster();
+            throw;
+        }
+    }
+    void restoreBandMaster() {
+        afterBandRender = {};
+        bandShadows = bandProof->shadows;
+        draft.current().image = bandProof->frame.image;
+        bandPreviewDirty = false;
+        gallery(tab);
+    }
+    void checkBandRender() {
+        if (closing || !bandRender.valid())
+            return;
+        if (bandRender.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
+            timer(2, 24);
+            return;
+        }
+        const bool same = bandProof && bandProof->cache && renderingCache.lock() == bandProof->cache &&
+                          renderingShadows == bandShadows;
+        try {
+            auto next = bandRender.get();
+            // A previous drag or a closed gallery may finish late. Never
+            // replace the user's latest palette, pan or parameter choice.
+            if (same) {
+                bandProof = std::move(next);
+                draft.current().image = bandProof->frame.image;
+                bandPreviewDirty = false;
+                gallery(tab);
+            }
+        } catch (const std::exception &e) {
+            if (same) {
+                restoreBandMaster();
+                say(errorText(e));
+                return;
+            }
+        }
+        if (bandPending())
+            startBandRender();
+        else if (afterBandRender) {
+            auto done = std::move(afterBandRender);
+            afterBandRender = {};
+            done();
+        }
+        redraw();
+    }
+    void changeBandShadows(BandShadows next) {
+        if (!bandProof || !bandProof->cache || next == bandShadows)
+            return;
+        bandShadows = next;
+        bandPreviewDirty = true;
+        auto finish = [this] {
+            if (!bandProof)
+                return;
+            startBandRender();
+            if (bandPreviewDirty)
+                updateBandPreview(true);
+            else
+                gallery(tab);
+        };
+        if (drag)
+            release = finish;
+        else
+            finish();
+        redraw();
+    }
+    void withBandMaster(Action action) {
+        if (!bandPending())
+            action();
+        else {
+            afterBandRender = std::move(action);
+            startBandRender();
+            redraw();
+        }
+    }
+    void editBandPalette() {
+        // closeDialog releases both preview objects. Move the entire draft
+        // first so later palette edits still start from its neutral master.
+        auto next = std::move(draft);
+        closeDialog();
+        installAlbum(std::move(next));
+        say(L"合成图已暂存于内存，退出前请导出成片。");
+    }
+    void saveBandPalette() {
+        auto stem = bandFiles[3].empty() ? wstring(L"RGB_彩月_") : wstring(L"LRGB_彩月_");
+        auto picked = picker(true, L"tif", stem + paletteNames[draft.current().edit().palette]);
+        if (picked.empty())
+            return;
+        const auto dest = picked.front();
+        auto source = [&](const Path &p) { return sameBand(dest, p); };
+        if (std::any_of(bandFiles.begin(), bandFiles.end(), source) ||
+            std::any_of(bandPool.begin(), bandPool.end(), source)) {
+            say(L"请选择新的文件名，不能覆盖原片。");
+            return;
+        }
+        const auto selected = draft.current();
+        task(L"正在保存所选配色…", [=](Result &result) {
+            save(dest, output(selected, Format::Tiff, 16), true);
+            result.toast = L"已保存  ·  " + dest.filename().wstring();
+        }, true);
+    }
     void import(vector<Path> files, bool append = false) {
         if (files.empty() || busy)
             return;
+        if (page == Page::Bands) {
+            importBands(files);
+            return;
+        }
         if (files.size() == 1 && suffixMatches(files[0], L"json")) {
             restoreFile(files[0]);
             return;
@@ -2340,8 +2909,7 @@ struct View {
         vector<Path> fresh;
         for (const auto &file : files) {
             auto same = [&](const Path &other) {
-                std::error_code ec;
-                return file == other || std::filesystem::equivalent(file, other, ec);
+                return sameBand(file, other);
             };
             if (std::none_of(a.frames.begin(), a.frames.end(),
                              [&](const Frame &frame) { return same(frame.image->path); }) &&
@@ -2353,10 +2921,10 @@ struct View {
             return;
         }
         a.index = int(a.frames.size());
-        bool post = loaded() && f().post;
+        bool post = loaded() && f().post && (append || !doc.hasComposite());
         if (!append && loaded()) {
             a.useCGI = doc.useCGI;
-            if (f().image->path.filename() != L"demo.png")
+            if (f().image->path != data / L"demo.png")
                 a.algorithm = doc.algorithm;
         }
         task(L"正在识别月面、匹配地貌…", [=](Result &result) mutable {
@@ -2370,6 +2938,15 @@ struct View {
                 a.frames.push_back(std::move(frame));
             }
             calibrateGroup(a);
+            // Apply the initial view only to newly opened bundled examples.
+            // Appending photos must preserve any edits to an existing demo.
+            for (size_t i = a.index; i < a.frames.size(); ++i) {
+                auto &frame = a.frames[i];
+                if (frame.image->path == data / L"demo.png") {
+                    frame.orient = 1;
+                    applyRotationCrop(frame);
+                }
+            }
             result.album = std::move(a);
             result.load = true;
         });
@@ -2377,7 +2954,9 @@ struct View {
     void exportTo(Format kind, Scope mode = Scope::Merged, bool transparent = false) {
         bool zip = mode == Scope::Each || mode == Scope::Album;
         wstring ext = zip ? L"zip" : extension(f(), kind);
-        wstring name = f().image->path.stem().wstring();
+        const auto &im = *f().image;
+        wstring name = im.isComposite() ? (im.bandSources[3].empty() ? L"RGB" : L"LRGB")
+                                        : im.path.stem().wstring();
         name += kind == Format::Csv        ? L"_联合校色数据"
                 : kind == Format::Report   ? L"_处理报告"
                 : kind == Format::Mask     ? L"_月面蒙版"
@@ -2475,7 +3054,7 @@ struct View {
                                        tray ? L"收起照片栏" : L"展开照片栏", L"移除当前照片",
                                        L"后期预设与配色", L"切换单栏 / 双栏布局"});
         items.insert(items.end(),
-                     {hist ? L"隐藏直方图" : L"显示直方图", L"布局复位", L"关于 MoonPalette"});
+                     {L"多通道合成…", hist ? L"隐藏直方图" : L"显示直方图", L"布局复位", L"关于 MoonPalette"});
         menu(
             box(6, 4, 46, 35), items, -1,
             [this](int i) {
@@ -2524,6 +3103,7 @@ struct View {
                             model.center = m.center;
                             model.target = m.target;
                             model.transform = m.transform;
+                            model.response = {};
                             model.peak = m.peak;
                             model.field.release();
                             model.spectral.reset();
@@ -2557,12 +3137,15 @@ struct View {
                     scroll[0] = scroll[1] = 0;
                     break;
                 case 15:
-                    hist = !hist;
+                    dialog(Page::Bands);
                     break;
                 case 16:
-                    resetLayout();
+                    hist = !hist;
                     break;
                 case 17:
+                    resetLayout();
+                    break;
+                case 18:
                     dialog(Page::About);
                     break;
                 }
@@ -2598,13 +3181,13 @@ struct View {
         if (t == 4)
             galleryLooks = looks();
         Frame proxy = draft.current();
-        auto im = std::make_shared<Image>(*f().image);
+        auto im = std::make_shared<Image>(*proxy.image);
         proxy.image = im;
         im->preview = thumbnail(im->preview, 275);
         proxy.labels.release();
         proxy.alpha.release();
-        cv::resize(f().labels, proxy.labels, im->preview.size(), 0, 0, cv::INTER_NEAREST);
-        cv::resize(f().alpha, proxy.alpha, im->preview.size(), 0, 0, cv::INTER_AREA);
+        cv::resize(draft.current().labels, proxy.labels, im->preview.size(), 0, 0, cv::INTER_NEAREST);
+        cv::resize(draft.current().alpha, proxy.alpha, im->preview.size(), 0, 0, cv::INTER_AREA);
         int count = t == 0   ? int(std::size(paletteOrder))
                     : t == 2 ? 4
                     : t == 4 ? std::min(8, std::max(0, int(galleryLooks.size()) - lookScroll))
@@ -2630,8 +3213,10 @@ struct View {
         redraw();
     }
     void dialog(Page p, int k = 0) {
-        if (busy || (!loaded() && p != Page::About))
+        if (busy || (!loaded() && p != Page::About && p != Page::Bands))
             return;
+        if (p == Page::Bands && !bandProof)
+            resetBandView();
         defaultZone = "+08:00";
         closeDialog();
         dialogScroll = 0;
@@ -2805,6 +3390,22 @@ struct View {
         if (elevation)
             col(2, L"海拔 m", p.elevation, -500, 10000, 0);
     }
+    void shadowControls(int x, int y, int sw) {
+        card(dc, box(x, y, sw, 48), sheet, line, 7);
+        const int cell = (sw - 124) / 2;
+        const int nameWidth = sw < 790 ? 62 : 78;
+        slide(box(x + 12, y + 9, cell - 16, 30), L"暗部保色", bandShadows.color,
+              BandShadows::minColor, BandShadows::maxColor, 0,
+              [this](float v) { changeBandShadows({int(v), bandShadows.edge}); },
+              rail, rail, nameWidth, 45, L"%", true, 100);
+        rect(dc, box(x + cell + 6, y + 11, 1, 26), line);
+        slide(box(x + cell + 20, y + 9, cell - 16, 30), L"坑缘保护", bandShadows.edge,
+              BandShadows::minEdge, BandShadows::maxEdge, 0,
+              [this](float v) { changeBandShadows({bandShadows.color, int(v)}); },
+              rail, rail, nameWidth, 45, L"%", bandShadows.color != 0, 100);
+        button(box(x + sw - 105, y + 9, 96, 30), L"重置暗部",
+               [this] { changeBandShadows({}); }, 3, Reset);
+    }
     void dialogBox() {
         if (page == Page::None)
             return;
@@ -2818,9 +3419,16 @@ struct View {
             dimBackground(dc, w, h);
 #endif
         }
+        const bool compactBands = page == Page::Bands && h < 487;
         int ww = 444, hh = 326;
         wstring caption, action = L"应用";
         switch (page) {
+        case Page::Bands:
+            caption = L"多通道合成";
+            ww = 584;
+            hh = compactBands ? 412 : 465;
+            action = L"合成并配色";
+            break;
         case Page::Export:
             caption = L"导出图像";
             ww = 382;
@@ -2862,8 +3470,17 @@ struct View {
             break;
         case Page::Gallery:
             caption = L"配色方案";
+            if (bandProof) {
+                auto mode = bandProof->selected;
+                caption = L"多通道合成  ·  配色方案     ";
+                caption += mode == BandColor::Spatial ? L"WAC2 空间校色"
+                           : mode == BandColor::Wac ? L"WAC2 全局校色"
+                           : mode == BandColor::Relative ? L"通道相对平衡"
+                           : L"直接合成";
+                caption += bandProof->stretched ? L"  ·  自动拉伸" : L"  ·  保留原亮度";
+            }
             ww = 1080;
-            hh = 660;
+            hh = bandProof && bandProof->cache ? 720 : 660;
             action = L"应用到照片";
             break;
         case Page::Edge:
@@ -2890,7 +3507,7 @@ struct View {
         dialogMax = std::max(0, hh + 22 - h);
         dialogScroll = std::clamp(dialogScroll, 0, dialogMax);
         int x = (w - ww) / 2, y = std::max(11, (h - hh) / 2) - dialogScroll, l = x + 18,
-            r = x + ww - 18, sw = ww - 36, b = y + hh - 50;
+            r = x + ww - 18, sw = ww - 36, b = y + hh - (compactBands ? 46 : 50);
         card(dc, box(x - 4, y - 4, ww + 8, hh + 8), black, black, 10);
         card(dc, box(x, y, ww, hh), body, entryBorder, 9);
         label(box(l, y + 6, sw - 30, 35), caption, ink, 16, 600);
@@ -2901,9 +3518,10 @@ struct View {
                 closeDialog();
         };
         tool(box(r - 20, y + 9, 24, 25), Close, L"关闭", dismiss);
-        int top = y + 52;
+        int top = y + (compactBands ? 46 : 52);
+        const int rowStep = compactBands ? 34 : 40;
         auto row = [&](int lineIndex, const wstring &name) {
-            int yy = top + lineIndex * 40;
+            int yy = top + lineIndex * rowStep;
             label(box(l, yy, 98, 31), name, ink);
             return box(l + 98, yy, sw - 98, 31);
         };
@@ -2912,6 +3530,98 @@ struct View {
         };
         Action ok = [this] { closeDialog(); };
         switch (page) {
+        case Page::Bands: {
+            button(box(l, top, sw - 78, 31), bandPool.empty() ? L"添加候选图…   也可将黑白图拖到此窗口"
+                   : L"继续添加候选图…   已载入 " + num(bandPool.size()) + L" 张", [this] {
+                auto files = picker(false, L"", L"", true, L"添加候选图，再手动分配通道");
+                if (!files.empty())
+                    importBands(files);
+            }, 4, Open);
+            button(box(r - 70, top, 70, 31), L"清空", [this] {
+                bandPool.clear();
+                bandFiles = {};
+                resetBandView();
+                redraw();
+            }, 4);
+            const wchar_t *names[] = {L"R    红", L"G    绿", L"B    蓝", L"L    亮度"};
+            for (int i = 0; i < 4; ++i) {
+                auto rect = row(i + 1, names[i]);
+                rect.right -= 78;
+                auto browse = [this, i] {
+                    const wchar_t *prompts[] = {L"指定红通道 R", L"指定绿通道 G",
+                                                L"指定蓝通道 B", L"指定亮度 L，可复用 R、G 或 B"};
+                    auto picked = picker(false, L"", L"", false, prompts[i]);
+                    if (!picked.empty())
+                        setBand(i, picked.front());
+                };
+                vector<Path> choices = bandPool;
+                auto include = [&](const Path &file) {
+                    if (!file.empty() && std::none_of(choices.begin(), choices.end(),
+                            [&](const Path &p) { return sameBand(p, file); }))
+                        choices.push_back(file);
+                };
+                if (i == 3)
+                    for (int j = 0; j < 3; ++j)
+                        include(bandFiles[j]);
+                else
+                    include(bandFiles[3]);
+                include(bandFiles[i]);
+                if (choices.empty()) {
+                    button(rect, i == 3 ? L"可选，留空使用 G 的亮度" : L"选择黑白图…", browse, 4);
+                } else {
+                    const auto &selected = bandFiles[i];
+                    vector<wstring> labels{i == 3 ? L"留空 · 跟随 G 通道" : L"未分配"};
+                    int index = 0;
+                    for (const auto &file : choices) {
+                        auto labelText = file.filename().wstring();
+                        if (std::count_if(choices.begin(), choices.end(), [&](const Path &other) {
+                                return file.filename() == other.filename();
+                            }) > 1)
+                            labelText = file.parent_path().filename().wstring() + L" / " + labelText;
+                        if (i == 3)
+                            for (int j = 0; j < 3; ++j)
+                                if (sameBand(file, bandFiles[j]))
+                                    labelText = L"复用 " + wstring(1, L"RGB"[j]) + L"  ·  " + labelText;
+                        labels.push_back(labelText);
+                        if (sameBand(file, selected))
+                            index = int(labels.size()) - 1;
+                    }
+                    combo(rect, labels, index, [this, i, choices](int k) {
+                        setBand(i, k ? choices.at(k - 1) : Path{});
+                    });
+                }
+                button(box(r - 70, rect.top, 70, 31), L"浏览…", browse, 4);
+            }
+            combo(row(5, L"处理方式"), {L"自动处理  ·  相对校色", L"直接合成", L"WAC2 全局校色", L"WAC2 空间校色"},
+                  int(bandMode), [this](int k) {
+                      if (bandMode != BandColor(k))
+                          bandLook.reset();
+                      bandMode = BandColor(k);
+                      bandStrength = defaultBandGain(bandMode);
+                      redraw();
+                  });
+            if (bandMode == BandColor::Auto) {
+                tabs(row(6, L"亮度处理"), {L"自动拉伸", L"保留原亮度"}, bandStretch ? 0 : 1,
+                     [this](int k) { bandStretch = k == 0; redraw(); });
+            } else {
+                vector<wstring> levels{L"1×", L"3×", L"4.5×", L"6×", L"9×"};
+                levels[defaultBandGain(bandMode)] += L"  默认";
+                combo(row(6, L"色彩倍率"), levels, bandStrength, [this](int k) { bandStrength = k; redraw(); });
+            }
+            if (!compactBands) {
+                note(box(l, top + 281, sw, 22), L"R、G、B 使用不同的线性黑白图。L 可复用其中一张，也可另选亮度图。");
+                note(box(l, top + 303, sw, 22), bandMode == BandColor::Auto
+                     ? L"自动对齐并修正色差。若 WAC2 校验未通过，将按实拍通道平衡颜色。"
+                     : L"手动模式保留原亮度。若指定的 WAC2 校色未通过检验，将停止出图。");
+            }
+            if (bandMode != BandColor::Direct)
+                note(box(l, top + (compactBands ? 244 : 325), sw, 22),
+                     L"通过 WAC2 校验后，可在配色预览中实时调节暗部保色与坑缘保护。");
+            label(box(l, b, sw - 170, 32), bandLook ? L"返回预览可保留所选配色和预览位置。" :
+                  L"先预览配色方案，再进入主界面或另存 TIFF。", muted, 12);
+            ok = [this] { prepareBands(); };
+            break;
+        }
         case Page::Confirm: {
             if (!samples.empty())
                 contain(dc, box(l, top, sw, 212), samples[0]);
@@ -2976,7 +3686,7 @@ struct View {
                       });
                 note(box(l, top + rowIndex * 40, sw, 54),
                      scope == Scope::Each
-                         ? L"每个月盘独立保存为透明图或蒙版，保留原尺寸与位置。未选过的月盘保留原样。"
+                         ? L"每个月盘独立保存为透明图或蒙版，共用当前裁剪范围。未选过的月盘保留原样。"
                      : scope == Scope::Current
                          ? L"只应用当前月盘的调整。其他月盘在成片中保留原样。"
                          : L"成片保留画面中的全部调整。蒙版和透明图包含已选过的月盘。");
@@ -2994,7 +3704,7 @@ struct View {
             const wstring sourceFormat = scope == Scope::Album ? L"随原片  ·  TIFF / PNG"
                                          : f().image->tiff ? L"TIFF" : L"PNG";
             if (fmt == Format::Mask)
-                fixed(formatRow, L"PNG  ·  灰度");
+                fixed(formatRow, L"PNG  ·  单通道");
             else if (fmt == Format::Original)
                 fixed(formatRow, sourceFormat);
             else {
@@ -3023,13 +3733,17 @@ struct View {
                     bits = k ? 8 : 16;
                     redraw();
                 });
+            auto dimensions = plan(f()).size(f().image->raw.size());
+            wstring summary = scope == Scope::Album
+                                  ? L"各图使用各自的方向和裁剪范围。"
+                                  : num(dimensions.width) + L" × " + num(dimensions.height) + L" px  ·  ";
             note(box(l, top + rowIndex * 40 + 4, sw, 60),
-                 fmt == Format::Jpeg       ? L"JPG 仅支持 8 位有损压缩，不支持透明背景。"
-                 : fmt == Format::Original ? L"保留原片的通道值和原始位深，应用当前方向。"
+                 summary + (fmt == Format::Jpeg ? L"JPG 仅支持 8 位有损压缩，不支持透明背景。"
+                 : fmt == Format::Original ? L"保留原始位深，应用当前方向和裁剪。"
                  : fmt == Format::Mask     ? L"白色为月面，黑色为背景，灰色保留边缘过渡。"
-                 : moon                    ? L"保留画布尺寸与月面位置，月面以外区域透明。"
+                 : moon                    ? L"按当前画布导出，月面以外区域透明。"
                  : fmt == Format::Linear   ? L"线性 TIFF 包含已启用的明度拉伸与后期调整。"
-                                           : L"按原图分辨率导出，保留当前旋转与镜像。");
+                                           : L"保留当前旋转、镜像和裁剪。"));
             button(box(l, b, 77, 32), L"处理报告", [this] { exportTo(Format::Report); }, 3);
             if (!doc.csv.empty())
                 button(box(l + 80, b, 77, 32), L"联合数据", [this] { exportTo(Format::Csv); }, 3);
@@ -3039,7 +3753,7 @@ struct View {
         case Page::Observation: {
             vector<wstring> list;
             for (auto &fr : draft.frames)
-                list.push_back(fr.image->path.filename().wstring());
+                list.push_back(fr.image->name().wstring());
             auto &p = draft.frames[obIndex].capture;
             card(dc, box(l, top, sw, 200));
             if (list.size() > 1)
@@ -3114,10 +3828,13 @@ struct View {
             top += 40;
             vector<wstring> curves{L"自动识别", L"线性 RGB", L"sRGB"};
             label(box(l, top, 90, 31), L"原图输入曲线");
-            combo(box(l + 92, top, sw / 2 - 103, 31), curves, setupEncoding, [this](int k) {
-                setupEncoding = k;
-                redraw();
-            });
+            if (draft.current().image->isComposite())
+                label(box(l + 92, top, sw / 2 - 103, 31), L"sRGB  ·  合成底图", muted, 12);
+            else
+                combo(box(l + 92, top, sw / 2 - 103, 31), curves, setupEncoding, [this](int k) {
+                    setupEncoding = k;
+                    redraw();
+                });
             label(box(l + sw / 2 + 5, top, 73, 31), L"亮度梯度");
             combo(box(l + sw / 2 + 80, top, sw - sw / 2 - 80, 31), {L"自动平衡", L"完整补偿", L"关闭"},
                   cfg.gradient, [this](int k) {
@@ -3218,19 +3935,29 @@ struct View {
                                    ? im.models[f().active - 1]
                                    : im.model;
             const auto &m = f().calibrated ? *f().calibrated : disc;
+            const auto response = m.responseFor(c(), f().post);
             const auto &pose = disc.registration;
-            label(box(l, top, sw, 26), im.path.filename().wstring(), blue);
+            label(box(l, top, sw, 26), im.name().wstring(), blue);
             vector<wstring> lines = {
                 num(im.raw.cols) + L" × " + num(im.raw.rows) + L"   ·   " + num(im.bits) +
                     L" 位   ·   " + wide(im.encoding),
                 L"处理模式    " + (f().post ? wstring(L"仅后期") : wide(f().method)) +
                     L"    月盘数  " + num(f().count()),
                 wstring(pose.crescentScore > 0 ? L"弧线取样    " : L"匹配点    ") + num(m.matches) +
-                    (m.fallback
+                    (response.colored()
+                         ? (response.validated ? L"    已有彩色    " + num(response.baseline, 4) +
+                                                   L" → " + num(response.error, 4)
+                                               : wstring(L"    已有彩色，保守校正"))
+                     : m.regional()
+                         ? (f().post || !c().spatial || !c().anchor
+                                ? wstring(L"    区域偏色校正已关闭")
+                                : L"    区域校色    " + num(m.regionalBase, 4) + L" → " +
+                                      num(response.localGain > 1 ? response.error : m.after, 4))
+                     : m.fallback
                          ? wstring(L"    校色置信度低，已采用保守校正")
                          : L"    色度偏差    " + num(m.before, 4) + L" → " + num(m.after, 4)),
                 L"月面直径    " + num(m.diameter) + L" px    锐化补偿    " + num(m.sharp, 2) + L"×",
-                L"实际平滑    " + num(c().sigma * (c().automatic ? m.smoothing : 1), 2) +
+                L"实际平滑    " + num(m.chromaSigma(c(), f().post), 2) +
                     L" px    底部保护    " + num(m.footer) + L" 行",
                 L"观测时间    " + wide(f().capture.when),
                 L"地点    " + num(f().capture.lat, 6) + L"° N    " + num(f().capture.lon, 6) +
@@ -3323,6 +4050,25 @@ struct View {
         default:
             break;
         }
+        if (bandProof) {
+            button(box(l + 96, b, 98, 32), L"返回通道", [this] { revisitBands(); }, 3);
+            const auto method = bandProof->selected;
+            wstring summary = method == BandColor::Relative ? L"通道相对平衡未使用暗部调节"
+                              : method == BandColor::Direct ? L"直接合成未使用暗部调节"
+                              : !bandProof->cache ? L"未检测到可额外保色的暗部"
+                              : afterBandRender ? L"正在等待全分辨率结果…"
+                              : drag && bandPending() ? L"实时预览中…"
+                              : bandPending() ? L"正在更新全分辨率结果…"
+                              : !bandShadows.color ? L"保守处理 · 坑缘保护已停用"
+                              : sw < 850 ? L"拖动预览，双击滑杆复位"
+                              : L"暗部偏淡时提高保色，出现彩边时提高保护。双击滑杆可复位。";
+            label(box(l + 208, b, sw - 450, 32), summary, muted, 12);
+            button(box(r - 231, b, 108, 32), L"另存 TIFF…",
+                   [this] { withBandMaster([this] { saveBandPalette(); }); }, 3);
+            button(box(r - 115, b, 115, 32), L"进入主界面",
+                   [this] { withBandMaster([this] { editBandPalette(); }); }, 2);
+            return;
+        }
         if (page != Page::Info && page != Page::About)
             button(box(r - (page == Page::Confirm ? 174 : 158), b, 63, 32), L"取消", dismiss, 0);
         button(page == Page::Confirm ? box(r - 104, b, 104, 32) : box(r - 90, b, 90, 32), action, ok,
@@ -3352,9 +4098,27 @@ struct View {
         } else {
             samples.push_back(view.apply(current));
             auto markers = current.clone();
-            for (auto &s : f.image->model.samples) {
-                auto &m = f.image->model;
-                auto residual = m.transform * (s.x - m.center) + m.target - s.y;
+            const auto &m = f.modelAt(f.active);
+            const auto response = m.responseFor(f.edit(), f.post);
+            for (auto &s : m.samples) {
+                auto residual = (response.active() ? response.correct(s.x)
+                                                     : m.transform * (s.x - m.center) + m.target) - s.y;
+                if (response.crescent) {
+                    const auto &phase = *response.crescent;
+                    residual += phase.offset(2.f * s.pt.x / f.image->preview.cols - 1,
+                                             2.f * s.pt.y / f.image->preview.rows - 1, s.logLight);
+                    if (!phase.residual.empty()) {
+                        auto dim = f.image->preview.size();
+                        int x = int((s.pt.x + .5f) * phase.residual.cols / dim.width);
+                        int y = int((s.pt.y + .5f) * phase.residual.rows / dim.height);
+                        auto color = phase.displayColor(residual + s.y);
+                        residual = phase.applyResidual(color, phase.residual.at<V3>(y, x)) -
+                                   (s.y - m.response.target + phase.neutral);
+                    }
+                }
+                if (!response.colored() && m.regional() && f.edit().spatial && f.edit().anchor)
+                    residual += fieldAt(response.field.empty() ? m.field : response.field, s.pt,
+                                        f.image->preview.size());
                 auto c = cv::norm(residual) < .018 ? cv::Scalar(176, 218, 105, 255)
                                                    : cv::Scalar(126, 130, 255, 255);
                 cv::drawMarker(markers, s.pt, c, cv::MARKER_CROSS, 13, 2, cv::LINE_AA);
@@ -3363,13 +4127,39 @@ struct View {
         }
         redraw();
     }
+    void bandPreview(RECT r) {
+        const int span = width(r);
+        tabs(box(r.right - 164, r.top - 38, 164, 31), {L"全图", L"2×", L"4×"}, bandZoom,
+             [this](int i) { bandZoom = i; redraw(); });
+        if (!bandZoom || combination.empty()) {
+            contain(dc, r, combination);
+            return;
+        }
+        if (span > 350)
+            label(box(r.left + 74, r.top - 37, span - 242, 29), L"拖动查看", muted, 12);
+        const int cols = combination.cols, rows = combination.rows;
+        int cw = std::max(1, cols >> bandZoom), ch = std::max(1, rows >> bandZoom);
+        int x = std::clamp(cvRound(bandCenter.x * cols - .5f * cw), 0, cols - cw);
+        int y = std::clamp(cvRound(bandCenter.y * rows - .5f * ch), 0, rows - ch);
+        contain(dc, r, combination(cv::Rect(x, y, cw, ch)));
+        float scale = std::min(float(span) / cw, float(height(r)) / ch);
+        hit(r, [=] {
+            int ox = mx, oy = my;
+            drag = [=](int px, int py) {
+                float left = std::clamp(x + (ox - px) / scale, 0.f, float(cols - cw));
+                float top = std::clamp(y + (oy - py) / scale, 0.f, float(rows - ch));
+                bandCenter = {(left + .5f * cw) / cols, (top + .5f * ch) / rows};
+                redraw();
+            };
+        }, L"拖动查看局部，双击返回全图", [this] { bandZoom = 0; redraw(); });
+    }
     void galleryPage(int l, int top, int sw, int b, Action &ok) {
         if (page == Page::Inspection) {
             auto &fr = draft.frames[obIndex];
             auto &m = fr.calibrated ? *fr.calibrated : fr.image->model;
             vector<wstring> list;
             for (auto &frame : draft.frames)
-                list.push_back(frame.image->path.filename().wstring());
+                list.push_back(frame.image->name().wstring());
             if (!doc.csv.empty()) {
                 combo(box(l, top, sw / 3, 31), list, obIndex, [this](int i) {
                     obIndex = i;
@@ -3389,7 +4179,7 @@ struct View {
             } else
                 label(box(l, top, 224, 31), L"效果 / 采样区", ink, 14, 600);
             label(box(l + 248, top, sw - 248, 32),
-                  draft.diagnosis.empty() ? fr.image->path.filename().wstring() : wide(draft.diagnosis),
+                  draft.diagnosis.empty() ? fr.image->name().wstring() : wide(draft.diagnosis),
                   blue);
             for (int i = 0; i < 2; i++) {
                 auto area = box(l + (sw + 10) * i / 2, top + 42, (sw - 10) / 2, b - top - 100);
@@ -3448,19 +4238,30 @@ struct View {
                 hit(r, [this, k] { gallery(k); });
             }
             int span = sw * 44 / 100;
+            int footer = b;
+            if (bandProof && bandProof->cache) {
+                b -= 60;
+                shadowControls(l, b, sw);
+            }
             label(box(l, top + 45, span, 34), L"组合预览", ink, 14, 600);
             auto r = box(l, top + 84, span, b - top - 98);
             rect(dc, r, black);
-            contain(dc, r, combination);
+            if (bandProof)
+                bandPreview(r);
+            else
+                contain(dc, r, combination);
             button(
-                box(l, b, 88, 32), L"还原",
+                box(l, footer, 88, 32), bandProof ? L"还原配色" : L"还原",
                 [this] {
-                    draft = doc;
+                    if (bandProof)
+                        draft.current().edit() = bandProof->frame.edit();
+                    else
+                        draft = doc;
                     lookChoice = -1;
                     gallery(0);
                 },
                 3, Reset);
-            if (doc.frames.size() > 1)
+            if (!bandProof && doc.frames.size() > 1)
                 button(
                     box(l + 95, b, 120, 32), L"应用到整组",
                     [this] {
@@ -3535,9 +4336,16 @@ struct View {
             int x = l + i % cols * ww, y = top + 46 + i / cols * hh;
             auto r = box(x, y, ww - 6, hh - 6);
             card(dc, r, selected == i ? accent : sheet, selected == i ? blue : line);
-            contain(dc, box(x + 4, y + 5, ww - 14, hh - 46), samples[i]);
-            label(box(x, y + hh - 38, ww - 6, 31), names[i], selected == i ? blue : ink, 13, 500,
-                  DT_CENTER);
+            if (bandProof && hh < 88 && ww >= 108) {
+                int side = std::min(hh - 14, ww - 73);
+                contain(dc, box(x + 5, y + (hh - 6 - side) / 2, side, side), samples[i]);
+                label(box(x + side + 7, y, ww - side - 16, hh - 6), names[i],
+                      selected == i ? blue : ink, 12, 500, DT_CENTER);
+            } else {
+                contain(dc, box(x + 4, y + 5, ww - 14, hh - 46), samples[i]);
+                label(box(x, y + hh - 38, ww - 6, 31), names[i], selected == i ? blue : ink, 13, 500,
+                      DT_CENTER);
+            }
             hit(r, [this, i] {
                 auto &cfg = draft.current().edit();
                 if (!tab)
@@ -3564,7 +4372,129 @@ struct View {
         };
     }
     void paint() {
+        if (capturing && !shot.empty() && !busy && bandProof) {
+            // Exercise the same gallery hit targets as the user, including
+            // switching back to classic and restoring the initial selection.
+            auto select = [&](int x, int y) {
+                paintWorkspace();
+                down(x, y);
+                up();
+            };
+            const auto original = c().palette;
+            auto first = combination.clone();
+            int l = (w - 1080) / 2 + 18, y = (h - (bandProof->cache ? 720 : 660)) / 2;
+            if (scenario == L"bands-live") {
+                auto cache = bandProof->cache;
+                auto undoSize = past.size();
+                int row = y + 634;
+                select(l + 430, y + 113);
+                paintWorkspace();
+                down(l + 96, row);
+                paintWorkspace();
+                if (!cache || !drag || bandShadows.color || bandRender.valid() ||
+                    !cv::norm(first, combination, cv::NORM_INF))
+                    throw std::runtime_error("shadow drag");
+                up();
+                select(l + 564, row);
+                if (bandShadows.edge != 100)
+                    throw std::runtime_error("disabled edge guard");
+                select(l + 985, row);
+                bool ready = false;
+                withBandMaster([&] { ready = true; });
+                while (bandRender.valid()) {
+                    bandRender.wait();
+                    checkBandRender();
+                }
+                timer(2);
+                auto actual = cv::imdecode(output(draft.current(), Format::Tiff, 16), -1);
+                cv::Mat expected;
+                cv::cvtColor(f().image->raw, expected, cv::COLOR_RGB2BGR);
+                if (!ready || bandZoom != 2 || bandProof->cache != cache || past.size() != undoSize ||
+                    !(bandProof->shadows == BandShadows{}) || cv::norm(expected, actual, cv::NORM_INF))
+                    throw std::runtime_error("cached shadow result");
+                paintWorkspace();
+                return;
+            }
+            auto tile = [&](int i) { select(l + 471 + 191 * i + 90, y + 240); };
+            tile(1);
+            if (samples.size() != 9 || draft.current().edit().palette != 0 ||
+                !cv::norm(first, combination, cv::NORM_INF))
+                throw std::runtime_error("palette preview");
+            tile(0);
+            if (cv::norm(first, combination, cv::NORM_INF))
+                throw std::runtime_error("palette stacking");
+            tile(2);
+            select(l + 44, y + 625);
+            if (c().palette != original || draft.current().edit().palette != classicPalette ||
+                cv::norm(first, combination, cv::NORM_INF))
+                throw std::runtime_error("palette restore");
+            if (scenario == L"bands-editor" || scenario == L"bands-home") {
+                auto prior = f().image;
+                if (scenario == L"bands-home")
+                    doc = Album{};
+                tile(1);
+                auto expected = combination.clone();
+                auto pixels = draft.current().image->raw.data;
+                select(l + 990, y + 625);
+                if (!loaded() || page != Page::None || bandProof || f().image->raw.data != pixels ||
+                    !f().image->isComposite() || !f().image->path.empty() || c().palette ||
+                    cv::norm(after, expected, cv::NORM_INF))
+                    throw std::runtime_error("memory workspace");
+                change([&] { c().choosePalette(classicPalette); });
+                if (cv::norm(after, first, cv::NORM_INF))
+                    throw std::runtime_error("workspace palette");
+                auto saved = report(doc);
+                history(true);
+                if (cv::norm(after, expected, cv::NORM_INF))
+                    throw std::runtime_error("workspace undo");
+                if (scenario == L"bands-editor") {
+                    history(true);
+                    if (f().image != prior)
+                        throw std::runtime_error("previous workspace");
+                    history(false);
+                }
+                auto recovered = restore(doc, saved);
+                if (cv::norm(develop(recovered.current(), false), first, cv::NORM_INF) ||
+                    recovered.current().image->fingerprint.empty() ||
+                    (f().count() && output(f(), Format::Original, 16).empty()))
+                    throw std::runtime_error("composite restore");
+                history(false);
+                message.clear();
+            }
+        }
         // Drive the actual hit targets for the offline preview regression.
+        if (capturing && !shot.empty() && !busy && loaded() && scenario == L"crop") {
+            change([&] {
+                f().rotation = 31;
+                frameAfterRotation();
+            });
+            auto src = f().image->raw.size();
+            auto automatic = plan(f()).region(src);
+            paintWorkspace();
+            down(left / 2 + 74, centerY() + 18);
+            up();
+            if (page != Page::Crop || cropBox != automatic || cropBox.size() == cropCanvas)
+                throw std::runtime_error("automatic crop");
+            paintWorkspace();
+            auto sel = cropScreenRect(cropImageRect());
+            down(sel.right, sel.bottom);
+            if (!drag)
+                throw std::runtime_error("crop handle");
+            drag(sel.right - 28, sel.bottom - 19);
+            up();
+            auto manual = cropBox;
+            key(VK_RETURN, false, false);
+            if (manual.width >= automatic.width || manual.height >= automatic.height ||
+                plan(f()).region(src) != manual || before.size() != after.size())
+                throw std::runtime_error("manual crop");
+            history(true);
+            if (plan(f()).region(src) != automatic)
+                throw std::runtime_error("undo crop");
+            history(false);
+            key('C', false, false);
+            if (page != Page::Crop || cropBox != manual)
+                throw std::runtime_error("restore crop");
+        }
         if (capturing && !shot.empty() && !busy && loaded() && scenario.rfind(L"toggle-", 0) == 0) {
             auto click = [&](int offset) {
                 paintWorkspace();
@@ -3594,8 +4524,14 @@ struct View {
         paintWorkspace();
     }
     void paintWorkspace() {
+        // Coalesce pointer events into a single preview for each paint.
+        updateBandPreview(false);
         hits.clear();
         curveBounds = {};
+        if (page == Page::Crop) {
+            cropPage();
+            return;
+        }
         int target = std::clamp(sideWidth                               ? sideWidth
                                 : layout == 2 || (!layout && w >= 1400) ? 668
                                                                         : 324,
@@ -3619,6 +4555,8 @@ struct View {
             button(
                 box(x + 6, y + 196, 128, 38), L"试用示例文件", [this] { import({data / L"demo.png"}); },
                 4);
+            button(box(x - 134, y + 246, 268, 34), L"多通道合成  ·  RGB / LRGB…",
+                   [this] { dialog(Page::Bands); }, 4);
         }
         topbar();
         dialogBox();
@@ -3703,7 +4641,7 @@ struct View {
     bool capturing = true;
     int quitCode = 0;
     void down(int x, int y, bool twice = false) {
-        if (closing || (busy && page != Page::Confirm))
+        if (closing || afterBandRender || (busy && page != Page::Confirm))
             return;
         if (twice && !busy && page == Page::None && loaded()) {
             if (std::abs(x - left) < 5) {
@@ -3810,7 +4748,7 @@ struct View {
     RECT histBounds{};
     float histScale = 1, histLow = 0;
     void key(int k, bool command, bool shift) {
-        if (drag)
+        if (drag || (busy && page != Page::Confirm))
             return;
         if (!menuItems.empty()) {
             if (k == VK_ESCAPE) {
@@ -3829,6 +4767,15 @@ struct View {
             return;
         }
         if (page != Page::None) {
+            if (page == Page::Crop) {
+                int step = shift ? 10 : 1;
+                if (k == VK_RETURN)
+                    finishCrop();
+                else if (k == VK_LEFT || k == VK_RIGHT)
+                    moveCrop(cropBox.x + (k == VK_LEFT ? -step : step), cropBox.y);
+                else if (k == VK_UP || k == VK_DOWN)
+                    moveCrop(cropBox.x, cropBox.y + (k == VK_UP ? -step : step));
+            }
             if (k == VK_ESCAPE) {
                 if (page == Page::Confirm)
                     respond(-1);
@@ -3860,6 +4807,10 @@ struct View {
         }
         if (!loaded())
             return;
+        if (k == 'C') {
+            beginCrop();
+            return;
+        }
         if (bin >= 0 && (k == VK_LEFT || k == VK_RIGHT || k == VK_ESCAPE)) {
             bin = k == VK_ESCAPE ? -1 : std::clamp(bin + (k == VK_RIGHT ? 1 : -1), 0, 255);
             redraw();
@@ -3953,6 +4904,8 @@ struct View {
 #endif
         if (done)
             done();
+        if (bandPending())
+            startBandRender();
         if (dirty)
             refresh();
     }
@@ -4023,7 +4976,7 @@ struct View {
                     files.emplace_back(file);
             }
             DragFinish(item);
-            if (!busy && page == Page::None) {
+            if (!busy && (page == Page::None || page == Page::Bands)) {
                 finishEdit(true);
                 menuItems.clear();
                 import(files, GetKeyState(VK_CONTROL) & 0x8000);

@@ -146,7 +146,7 @@ Bytes archive(const Album &a, Format fmt, int bits, Scope scope, bool transparen
         if (f.count() < 2 || !f.active || fmt == Format::Jpeg)
             throw std::runtime_error("format");
         for (int k = 1; k <= f.count(); k++)
-            z.add(f.image->path.stem().u8string() + "_moon" + std::to_string(k) + "." +
+            z.add(f.image->name().stem().u8string() + "_moon" + std::to_string(k) + "." +
                       utf8(extension(f, fmt)),
                   output(f, fmt, bits, k, true));
     } else {
@@ -154,7 +154,7 @@ Bytes archive(const Album &a, Format fmt, int bits, Scope scope, bool transparen
         for (auto &frame : a.frames) {
             i++;
             string stem = (i < 10 ? "0" : "") + std::to_string(i) + "_" +
-                          frame.image->path.stem().u8string() + "_palette";
+                          frame.image->name().stem().u8string() + "_palette";
             z.add(stem + "." + utf8(extension(frame, fmt)), output(frame, fmt, bits, 0, transparent));
             Album a1;
             a1.frames = {frame};

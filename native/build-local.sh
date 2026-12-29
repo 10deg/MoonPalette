@@ -31,7 +31,7 @@ for m in core geometry imgproc imgcodecs features flann video; do
     opts+=(-I"$src/modules/$m/include")
 done
 objects=()
-for name in analysis crescent spectral geometry grade capture engine joint project output local; do
+for name in analysis crescent spectral aberration geometry detail grade capture engine joint project output local; do
     o="$d/$name.o"
     objects+=("$o")
     if [[ ! -f "$o" || native/$name.cpp -nt "$o" || native/moon.hpp -nt "$o" || build/native/mp_version.hpp -nt "$o" || native/build-local.sh -nt "$o" ]]; then

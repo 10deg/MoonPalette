@@ -101,25 +101,113 @@ static void reliability(vector<Site> &sites, const vector<const Image *> &images
         sites.end());
 }
 
-static bool sample(const Image &im, Point2f xy, V2 &out, bool raw, int crop = 0) {
+static bool sample(const Image &im, Point2f xy, V2 &out, bool raw, int crop = 0,
+                   const Mat &smooth = {}) {
     auto &m = im.model;
     double z;
     Point2i p = lunarPixel(m, xy, &z);
-    if (z <= .34)
+    if (z <= (smooth.empty() ? .34 : .18))
         return false;
     if (p.x < 3 || p.x >= im.preview.cols - 3 || p.y < 3 || p.y >= im.preview.rows - 3 ||
         im.alpha.at<float>(p) < .98 || (!m.training.empty() && !m.training.at<uchar>(p)))
         return false;
     if ((crop == 1 && p.x * 2 >= im.preview.cols) || (crop == 2 && p.x * 2 < im.preview.cols))
         return false;
-    auto c = mean(im.preview(Rect(p.x - 2, p.y - 2, 5, 5)));
-    V3 q(float(c[0]) - m.sky[0], float(c[1]) - m.sky[1], float(c[2]) - m.sky[2]);
+    V3 q;
+    if (smooth.empty()) {
+        auto c = mean(im.preview(Rect(p.x - 2, p.y - 2, 5, 5)));
+        q = V3(float(c[0]), float(c[1]), float(c[2])) - m.sky;
+    } else
+        q = smooth.at<V3>(p) - m.sky;
     if (q.dot(Y) < .11 * m.peak || std::min({q[0], q[1], q[2]}) < .02 * m.peak ||
         std::max({q[0], q[1], q[2]}) > .99)
         return false;
     out = V2(logf(q[0] / q[1]), logf(q[2] / q[1]));
     if (!raw)
         out = m.transform * (out - m.center) + m.target;
+    return true;
+}
+// Estimate only a low-frequency colour residual on the visible lunar surface.
+// Do not project intensity, fine texture or the reference's terminator.
+bool fitCrescentResidual(Model &m, Size size, const Image *ref, int crop) {
+    if (!m.response.crescent || m.samples.size() < 500)
+        return false;
+    Mat smooth;
+    if (ref) {
+        auto &r = ref->model;
+        // A pre-coloured full disc can fail the ordinary RGB fit while the
+        // separately validated colour-response fit is still well constrained.
+        if (!r.geodetic || r.monochrome || r.response.crescent || ref->eclipse ||
+            r.profile != m.profile || r.matches < 10 ||
+            ((r.fallback || r.partial || r.response.colored()) && !r.response.validated))
+            return false;
+        GaussianBlur(ref->preview, smooth, Size(), std::max(1., std::max(ref->preview.cols, ref->preview.rows) / 360.));
+    }
+    auto &phase = *m.response.crescent;
+    float radius = float(std::hypot(m.pose(0, 0), m.pose(0, 1)));
+    ResidualField field{{}, std::clamp(.047f * radius, 10.f, 60.f), 1.5f, .96f};
+    vector<V2> delta;
+    int count[4]{};
+    auto observe = [&](const Sample &s) {
+        V2 target = s.y - m.response.target + phase.neutral;
+        if (ref) {
+            Point2f xy = (s.atlas - Point2f(575.5f, 575.5f)) / (1152.f * .477f);
+            V2 input;
+            if (!sample(*ref, xy, input, true, crop, smooth))
+                return;
+            auto &r = ref->model;
+            target = r.response.colored() ? r.response.correct(input)
+                                          : r.transform * (input - r.center) + r.target;
+        }
+        V2 drift = phase.offset(2.f * s.pt.x / size.width - 1, 2.f * s.pt.y / size.height - 1, s.logLight);
+        V2 prediction = phase.displayColor(phase.matrix * (s.x - m.response.center) + phase.target + drift);
+        V2 d = target - prediction;
+        delta.push_back(d);
+        field.add(s.pt, d * (.045f / std::max(.045f, float(norm(d)))));
+        ++count[field.sites.back().fold];
+    };
+    for (const auto &s : m.samples)
+        observe(s);
+    for (const auto &s : m.rimSamples)
+        observe(s);
+    if (delta.size() < 300 || delta.size() < m.samples.size() / 3 ||
+        *std::min_element(count, count + 4) < 40)
+        return false;
+    vector<float> before, after;
+    for (size_t i = 0; i < delta.size(); ++i) {
+        const auto &s = field.sites[i];
+        before.push_back(float(norm(delta[i])));
+        after.push_back(float(norm(delta[i] - field.predict(s.pt, s.fold))));
+    }
+    std::sort(before.begin(), before.end());
+    std::sort(after.begin(), after.end());
+    const size_t mid = delta.size() / 2, tail = delta.size() * 9 / 10;
+    if (before[mid] > .04f || after[mid] >= .90f * before[mid] || after[tail] >= .95f * before[tail])
+        return false;
+    // Near the limb the inversion from a camera pixel to longitude is
+    // ill-conditioned. Gradually limit colour extrapolation there, retaining
+    // more of a well-supported second observation of the same terrain.
+    Mat bias = field.grid(size, 96);
+    Mat result(bias.size(), CV_32FC3);
+    for (int y = 0; y < bias.rows; ++y)
+        for (int x = 0; x < bias.cols; ++x) {
+            Point2d p((x + .5) * size.width / bias.cols - .5, (y + .5) * size.height / bias.rows - .5);
+            float radius = 1.f;
+            if (auto ll = lunarCoordinate(m, p)) {
+                double visible;
+                auto xy = project(*ll, {}, &visible);
+                if (visible > 0)
+                    radius = float(norm(xy));
+            }
+            float t = unit((1.f - radius) / (ref ? .10f : .15f));
+            auto b = bias.at<V2>(y, x);
+            result.at<V3>(y, x) = {b[0], b[1], .15f + .85f * t * t * (3 - 2 * t)};
+        }
+    phase.residual = result;
+    phase.external = ref != nullptr;
+    phase.residualBase = before[mid];
+    phase.residualError = after[mid];
+    phase.residualSamples = int(delta.size());
     return true;
 }
 static bool cropMatch(const Image &source, const Image &sub) {
@@ -415,6 +503,11 @@ void calibrateGroup(Album &a) {
                 if (&g != &f && !g.image->model.partial && g.count() == 1 &&
                     cropMatch(*g.image, *f.image)) {
                     auto m = g.image->model;
+                    m.greenBorder = f.image->model.greenBorder;
+                    // A cropped field does not share the parent's coordinates
+                    // or optical residuals, even if its overall colour matches.
+                    m.response.crescent.reset();
+                    m.aberration = {};
                     m.field.release();
                     m.spectral.reset();
                     m.shifts[0] = m.shifts[1] = {};
@@ -424,6 +517,20 @@ void calibrateGroup(Album &a) {
                 }
             if (f.calibrated)
                 continue;
+        }
+        if (f.image->model.response.crescent && f.edit().terrainColor &&
+            f.image->model.responseFor(f.edit(), false).crescent && (a.reference || a.pin >= 0)) {
+            const Image *source = a.reference.get();
+            if (!source && a.pin != int(i) && a.pin < int(a.frames.size()) && a.frames[a.pin].count() == 1)
+                source = a.frames[a.pin].image.get();
+            if (source && source != f.image.get()) {
+                Model fit = f.image->model;
+                if (fitCrescentResidual(fit, f.image->preview.size(), source, a.reference ? a.refCrop : 0)) {
+                    f.calibrated = std::move(fit);
+                    f.method = a.reference ? "reference" : "joint";
+                }
+                continue;
+            }
         }
         if (int(i) == a.pin)
             fixed = jobs.size();
@@ -559,6 +666,7 @@ void calibrateGroup(Album &a) {
         if (before.empty() || median(after) >= .995 * median(before))
             continue;
         m.transform = a.reference ? t : t * m.transform;
+        m.response = {};
         m.target = pivot + shift;
         m.before = median(before);
         m.after = median(after);

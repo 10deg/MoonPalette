@@ -35,6 +35,30 @@ def serialize(rgb, profile):
     return buf.getvalue()
 
 
+def disc_center(pose, scale):
+    return (np.asarray(pose["transform"])[:, 2] + 0.5) / scale - 0.5
+
+
+def observation_source(source):
+    src = Processor.from_files(source)
+    if src.input.encoding != "srgb" or not src.input.profile:
+        raise ValueError("本测试针对带 sRGB 标记的原片")
+    return src, linear(src.raw, "srgb"), src.input.profile
+
+
+def heavy_inputs(source, cases=CASES, seed=21):
+    """Yield just the second-level inputs, without running the scoring/export pipeline."""
+    job, base, profile = observation_source(source)
+    cfg = job.prepare_auto(replace(DEFAULT, moon_only=False))
+    pose = job.report(cfg).get("pose")
+    if not pose:
+        raise RuntimeError("原片无法定位，不能建立对照")
+    obs = Observation(base, disc_center(pose, job.source.scale), pose["radius_px"], seed)
+    del job
+    for kind in cases:
+        yield f"{source.stem}-{kind}-2.tif", serialize(obs.generate(kind, True).image, profile)
+
+
 def jpeg(path, rgb, side=740):
     h, w = rgb.shape[:2]
     if max(h, w) > side:
@@ -240,7 +264,7 @@ def run_one(data, scene, row, root, clean, focus):
                 interpolation=cv2.INTER_NEAREST,
             ),
             landmarks=landmarks(pose, f.scale),
-            center=(np.asarray(pose["transform"])[:, 2] + 0.5) / f.scale - 0.5,
+            center=disc_center(pose, f.scale),
             radius=pose["radius_px"],
         )
     if row["case"] not in NEGATIVE:
@@ -253,12 +277,7 @@ def run_one(data, scene, row, root, clean, focus):
 
 
 def run(source, root, items, save_cases, seed, moon_only=False):
-    with tifffile.TiffFile(source) as tf:
-        profile = tf.pages[0].tags[34675].value
-    src = Processor.from_files(source)
-    if src.input.encoding != "srgb":
-        raise ValueError("本测试针对带 sRGB 标记的原片")
-    base = linear(src.raw, "srgb")
+    src, base, profile = observation_source(source)
     del src
     clean = {}
     obs = Observation(base, (base.shape[1] / 2, base.shape[0] / 2), min(base.shape[:2]) / 2, seed)

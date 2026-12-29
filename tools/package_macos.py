@@ -116,6 +116,7 @@ def main():
     args = parser.parse_args()
     if args.pack:
         digest = pack()
+        print(f"本机双击测试 MoonPalette {VERSION}  {DIST / APP}")
     elif args.check:
         digest = verify(DIST / APP, DIST / MACOS)
     else:

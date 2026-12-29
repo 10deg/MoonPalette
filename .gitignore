@@ -12,6 +12,7 @@ build/
 /*.[pP][nN][gG]
 /*.[tT][iI][fF]
 /*.[tT][iI][fF][fF]
+/test/
 /results/
 /docs/cleanup*.csv
 /docs/cleanup.md

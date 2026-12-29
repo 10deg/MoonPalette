@@ -302,7 +302,7 @@ struct Fit {
     Matx22f matrix;
     V2 operator()(V2 c) const { return matrix * (c - center) + b; }
 };
-Fit solveFit(const vector<Pair> &pairs, const V2 prior, int holdout) {
+Fit solveFit(const vector<Pair> &pairs, const V2 prior, int holdout, double penalty = .004) {
     vector<float> red, blue;
     vector<Pair> train;
     for (size_t i = 0; i < pairs.size(); i++)
@@ -328,7 +328,7 @@ Fit solveFit(const vector<Pair> &pairs, const V2 prior, int holdout) {
                     rhs(j, k) += weights[i] * v[j] * train[i].y[k];
             }
         }
-        double ridge = train.size() * .004 * .004;
+        double ridge = train.size() * penalty * penalty;
         for (int k = 0; k < 2; k++) {
             lhs(k, k) += ridge;
             rhs(k, k) += ridge * prior[k];
@@ -347,10 +347,114 @@ Fit solveFit(const vector<Pair> &pairs, const V2 prior, int holdout) {
     return f;
 }
 
+// Compare terrain variation, not absolute colour. A uniformly orange frame
+// and a neutral one should give the same result. These are spatially smoothed
+// matches inside the illuminated surface, before display saturation.
+int colorFold(const Sample &s) {
+    return (int(s.atlas.x / 132) + 2 * int(s.atlas.y / 132)) % 4;
+}
+ColorResponse colorSpread(const vector<Sample> &samples, int holdout) {
+    vector<float> u, v, a, b;
+    for (auto &s : samples)
+        if (colorFold(s) != holdout) {
+            u.push_back(s.x[0]);
+            v.push_back(s.x[1]);
+            a.push_back(s.y[0]);
+            b.push_back(s.y[1]);
+        }
+    ColorResponse r;
+    if (u.size() < 64)
+        return r;
+    r.center = V2(quantile(u), quantile(v));
+    r.target = V2(quantile(a), quantile(b));
+    for (size_t i = 0; i < u.size(); ++i) {
+        u[i] = float(norm(V2(u[i], v[i]) - r.center));
+        a[i] = float(norm(V2(a[i], b[i]) - r.target));
+    }
+    r.inputSpread = float(quantile(u));
+    r.referenceSpread = float(quantile(a));
+    if (r.inputSpread >= .06f && r.inputSpread > 1.75f * r.referenceSpread) {
+        r.scale = std::clamp(r.referenceSpread / r.inputSpread, .025f, .55f);
+        r.matrix *= r.scale;
+    }
+    return r;
+}
+
+ColorResponse fitColorResponse(const Model &m, Size size) {
+    if (m.monochrome || m.profile != "WAC2" || m.samples.size() < 100 ||
+        (!m.fallback && !m.regional()))
+        return {};
+    auto r = colorSpread(m.samples, -1);
+    if (!r.colored()) {
+        // Only lift a validated regional correction with actual colour signal.
+        // Use a common ceiling across neighbouring tiles to limit seams.
+        if (m.regional() && r.inputSpread > .003f && r.referenceSpread > .012f) {
+            float t = unit((r.referenceSpread / r.inputSpread - 1.f) / .8f);
+            float gain = 1 + (ColorResponse::maxGain - 1) * t * t * (3 - 2 * t);
+            if (gain > 1) {
+                Model trial = m;
+                if (fitRegional(trial, size, false, gain)) {
+                    r.localGain = gain;
+                    r.matrix = trial.transform;
+                    r.center = trial.center;
+                    r.target = trial.target;
+                    r.field = trial.field;
+                    r.baseline = m.after;
+                    r.error = trial.after;
+                }
+            }
+        }
+        return r;
+    }
+
+    // Normalize the axes before fitting. On already enhanced photographs an
+    // ordinary unconstrained fit often collapses one axis. Regularize toward
+    // a pure change of scale. Validate against this simpler alternative and
+    // against a neutral field on unseen terrain, refitting scale in each fold.
+    vector<float> simple, neutral, trial;
+    for (int hold = 0; hold <= 4; ++hold) {
+        auto part = hold == 4 ? r : colorSpread(m.samples, hold);
+        if (!part.colored())
+            return r;
+        vector<Pair> train;
+        for (auto &s : m.samples)
+            if (colorFold(s) != hold)
+                train.push_back({s.x * part.scale, s.y, s.pt});
+        if (hold < 4 && train.size() + 20 > m.samples.size())
+            return r;
+        auto fit = solveFit(train, V2(1, 1), -1, .017);
+        Mat singular;
+        SVD::compute(fit.matrix, singular);
+        if (determinant(fit.matrix) <= 0 || singular.at<float>(0) > 2 ||
+            singular.at<float>(1) < .35f)
+            return r;
+        if (hold == 4) {
+            r.matrix = fit.matrix * r.scale;
+            r.target = fit.b;
+            r.validated = true;
+            break;
+        }
+        for (auto &s : m.samples)
+            if (colorFold(s) == hold) {
+                simple.push_back(float(norm(part.correct(s.x) - s.y)));
+                neutral.push_back(float(norm(part.target - s.y)));
+                trial.push_back(float(norm(fit(s.x * part.scale) - s.y)));
+            }
+        if (hold == 3) {
+            r.baseline = float(quantile(simple));
+            r.error = float(quantile(trial));
+            if (r.error >= .92f * std::min(r.baseline, float(quantile(neutral))) ||
+                quantile(trial, .9) >= quantile(simple, .9))
+                return r;
+        }
+    }
+    return r;
+}
+
 // Check a local solution on a separate grid of surface texture, not just
 // the feature correspondences that selected it.
-static bool localGrid(const Registration &r, const Mat &gray, const Mat &valid, const Atlas &ref,
-                      vector<Point2f> &src, vector<Point2f> &dst) {
+static bool localGrid(Registration &r, const Mat &gray, const Mat &valid, const Atlas &ref,
+                      vector<Point2f> &src, vector<Point2f> &dst, bool detailMatch = false) {
     Model model;
     model.pose = r.transform;
     model.registration = r;
@@ -393,7 +497,10 @@ static bool localGrid(const Registration &r, const Mat &gray, const Mat &valid, 
     double radius = std::hypot(model.pose(0, 0), model.pose(0, 1));
     Mat u = detail(gray, a, std::clamp(radius / 70, 2., 35.)),
         v = detail(ref.grayImage, b, 1152 * .477 / 70);
-    if (u.dot(v) <= .35 * norm(u) * norm(v))
+    r.textureScore = u.dot(v) / std::max(1e-10, norm(u) * norm(v));
+    if (r.textureScore <= (detailMatch ? .56 : .35))
+        return false;
+    if (detailMatch && !verifyDetail(r, gray, ref.grayImage, a, b))
         return false;
     src.swap(a);
     dst.swap(b);
@@ -518,6 +625,10 @@ void calibrate(Image &im, const Mat &valid, const Mat &clean, float scale, const
                 best = r;
     if (!best.inliers)
         best = solveCrescent(gray, body, geo);
+    if (!best.inliers && src.empty())
+        for (auto &r : detailCandidates(gray, valid, ref.grayImage, ref.valid, geo, scale))
+            if (r.inliers > best.inliers && localGrid(r, gray, valid, ref, src, dst, true))
+                best = r;
     if (best.inliers) {
         m.geodetic = best.local;
         m.registration = best;
@@ -655,8 +766,18 @@ void calibrate(Image &im, const Mat &valid, const Mat &clean, float scale, const
     Fit f = solveFit(pairs, prior, -1);
     Mat s;
     SVD::compute(f.matrix, s);
-    if (m.after >= .9 * std::max(.003, quantile(scatter)) || determinant(f.matrix) <= 0 ||
-        s.at<float>(0) >= 6 || s.at<float>(1) <= .2f) {
+    double spread = std::max(.003, quantile(scatter));
+    bool weak = m.after >= .9 * spread || determinant(f.matrix) <= 0 ||
+                s.at<float>(0) >= 6 || s.at<float>(1) <= .2f;
+    // The previous regional model was evaluated on IR-pass images. Keep
+    // it for reproducing saved work only, not as a visible-light prior.
+    const double edge = std::min({m.pose(0, 2), m.pose(1, 2), clean.cols - m.pose(0, 2),
+                                  clean.rows - m.pose(1, 2)});
+    if (im.legacyRegional && m.profile == "WAC2" && best.inliers && !best.crescentScore && m.geodetic &&
+        !im.eclipse && edge < .45 * m.diameter * scale && (weak || !best.local) &&
+        fitRegional(m, clean.size(), weak))
+        return;
+    if (weak) {
         // Reject the unstable matrix. Align only the median of the sampled
         // region and attenuate noise, retaining the camera's local differences.
         m.center = f.center;
@@ -743,6 +864,16 @@ static Mat connectedShadows(const Mat &lum, const Mat &body, const Mat &occupied
 
 static Image identify(Image im, const Path &reference, Confirm confirm);
 
+static void preparePreview(Image &im) {
+    double scale = std::min(1., 1440. / std::max(im.raw.cols, im.raw.rows));
+    Mat lin = decode(im.raw, im.linear);
+    if (scale < 1.)
+        resize(lin, im.preview, Size(), scale, scale, INTER_AREA);
+    else
+        im.preview = lin;
+    im.fittedCapture = im.capture;
+}
+
 Image open(const Path &file, const Path &reference, bool linear, Confirm confirm, int encoding) {
     Image im;
     im.path = file;
@@ -767,15 +898,62 @@ Image open(const Path &file, const Path &reference, bool linear, Confirm confirm
     metadata(im, data, rgb, encoding);
     data.clear();
     data.shrink_to_fit();
-    double scale = std::min(1., 1440. / std::max(rgb.cols, rgb.rows));
-    Mat lin = decode(im.raw, im.linear);
-    if (scale < 1.)
-        resize(lin, im.preview, Size(), scale, scale, INTER_AREA);
-    else
-        im.preview = lin;
-    lin.release();
-    im.fittedCapture = im.capture;
+    preparePreview(im);
     return identify(std::move(im), reference, confirm);
+}
+
+// Some stacked RGB frames lack red and/or blue in their outer sensor rows.
+// Require entire lines of missing channels and normal RGB immediately inside.
+static Vec4i greenBorder(const Mat &raw) {
+    Vec4i widths{};
+    if (std::min(raw.cols, raw.rows) < 16)
+        return widths;
+    for (int edge = 0; edge < 4; ++edge) {
+        for (int i = 0; i <= 4; ++i) {
+            int n = edge % 2 ? raw.cols : raw.rows, missing = 0, rgb = 0;
+            for (int j = 0; j < n; ++j) {
+                int x = edge == 0 ? i : edge == 2 ? raw.cols - i - 1 : j;
+                int y = edge == 1 ? i : edge == 3 ? raw.rows - i - 1 : j;
+                auto q = raw.at<RGB16>(y, x);
+                missing += q[1] && (!q[0] || !q[2]);
+                rgb += q[0] && q[1] && q[2];
+            }
+            if (missing != n) {
+                if (rgb > n / 2)
+                    widths[edge] = i;
+                break;
+            }
+        }
+    }
+    return widths;
+}
+
+// Borrow ratios only for the affected lines. Keep measured green and leave
+// the immutable input, original view, post-only path and sky compositing alone.
+static Mat repairBorder(const Mat &src, const Model &m, float scale, Size size, int left, int top) {
+    auto b = m.greenBorder;
+    if (b == Vec4i())
+        return src;
+    int x0 = std::max(0, cvCeil(b[0] * scale) - left);
+    int y0 = std::max(0, cvCeil(b[1] * scale) - top);
+    int x1 = std::min(src.cols, size.width - left - cvCeil(b[2] * scale));
+    int y1 = std::min(src.rows, size.height - top - cvCeil(b[3] * scale));
+    if (x0 >= x1 || y0 >= y1 || (!x0 && !y0 && x1 == src.cols && y1 == src.rows))
+        return src;
+    Mat out = src.clone();
+    for (int y = 0; y < src.rows; ++y)
+        for (int x = 0; x < src.cols; ++x) {
+            if (y >= y0 && y < y1 && x == x0) {
+                x = x1 - 1;
+                continue;
+            }
+            V3 q = src.at<V3>(std::clamp(y, y0, y1 - 1), std::clamp(x, x0, x1 - 1));
+            auto &p = out.at<V3>(y, x);
+            if (q[1] > 1e-6f)
+                for (int k : {0, 2})
+                    p[k] = unit(p[1] * q[k] / q[1]);
+        }
+    return out;
 }
 
 static Image identify(Image im, const Path &reference, Confirm confirm) {
@@ -784,11 +962,12 @@ static Image identify(Image im, const Path &reference, Confirm confirm) {
         double(std::max(im.preview.cols, im.preview.rows)) / std::max(im.raw.cols, im.raw.rows);
     int w = im.preview.cols, h = im.preview.rows;
     int end = int(int64_t(im.raw.rows - m.footer) * h / im.raw.rows);
-    im.eclipse = eclipse(im.preview.rowRange(0, end));
+    im.eclipse = eclipse(im.preview.rowRange(0, end), im.fittedCapture);
     if (im.eclipse == 2 && (!confirm || !confirm(2)))
         throw Cancelled();
     im.labels = Mat::zeros(h, w, CV_8U);
     im.alpha = Mat::zeros(h, w, CV_32F);
+    m.greenBorder = greenBorder(im.raw);
     // A per-channel robust dark level from the outer frame. Ignore the footer.
     vector<float> rim[3];
     for (int y = 0; y < end; y += 3)
@@ -798,8 +977,17 @@ static Image identify(Image im, const Path &reference, Confirm confirm) {
                     rim[k].push_back(im.preview.at<V3>(y, x)[k]);
     for (int k = 0; k < 3; k++)
         m.sky[k] = float(quantile(rim[k], .18));
+    // A bright, textured rim on a filled frame is terrain, not a dark level.
+    // Removing that "sky" erases the mare and fragments the registration mask.
+    const bool filled = quantile(rim[1], .02) > .1 * quantile(rim[1], .995) &&
+                        quantile(rim[1], .75) > 1.15 * quantile(rim[1], .25) &&
+                        countNonZero(luminance(im.preview.rowRange(0, end)) < .25 * m.sky[1]) <
+                            .005 * w * end;
+    if (filled)
+        m.sky = {};
     Mat clean;
-    cv::max(im.preview - Scalar(m.sky[0], m.sky[1], m.sky[2]), 0, clean);
+    Mat signal = repairBorder(im.preview, m, float(scale), im.preview.size(), 0, 0);
+    cv::max(signal - Scalar(m.sky[0], m.sky[1], m.sky[2]), 0, clean);
     if (end < h)
         clean.rowRange(end, h).setTo(0);
     Mat lum = luminance(clean);
@@ -836,7 +1024,7 @@ static Image identify(Image im, const Path &reference, Confirm confirm) {
     Mat detail;
     absdiff(smooth, lum, detail);
     blur(detail, detail, Size(11, 11));
-    const float noise = std::max(0.f, float(quantile(rim[1], .18) - quantile(rim[1], .05)));
+    const float noise = filled ? 0 : std::max(0.f, float(m.sky[1] - quantile(rim[1], .05)));
     Mat occupied = Mat::zeros(h, w, CV_8U);
     Mat measured = Mat::zeros(h, w, CV_8U);
     for (size_t index = 0; index < std::min<size_t>(ids.size(), 9); index++) {
@@ -911,7 +1099,13 @@ static Image identify(Image im, const Path &reference, Confirm confirm) {
                     continue;
                 if (v.dot(v) > 1.18 && !m.partial)
                     continue;
-                if (luminous && value < .18 * m.peak && detail.at<float>(y, x) < .002 * m.peak)
+                // A smooth, dim mare on a registered crop is still surface.
+                // Only exempt connected signal inside the fitted disc. The
+                // brightness floor below still protects black gaps and sky.
+                const bool terrain = m.partial && m.registration.inliers && body.at<uchar>(y, x) &&
+                                     v.dot(v) < .99 * .99;
+                if (luminous && !filled && !terrain && value < .18 * m.peak &&
+                    detail.at<float>(y, x) < .002 * m.peak)
                     continue;
                 if ((!shadows.empty() && shadows.at<uchar>(y, x)) ||
                     (value > .004f * m.peak && (dim ? smooth.at<float>(y, x) : value) > threshold))
@@ -938,6 +1132,61 @@ static Image identify(Image im, const Path &reference, Confirm confirm) {
             }
             measured |= region & observed;
         }
+        if (!im.eclipse) {
+            m.response = fitColorResponse(m, clean.size());
+            // A whole crescent can register through local features. Classify
+            // by measured lit area and disc bounds, independently of solver.
+            if (m.response.colored() && !m.response.validated && m.geodetic &&
+                m.matches >= 10 && area < .40 * CV_PI * radius * radius &&
+                std::min({center.x, center.y, w - center.x, end - center.y}) >= .95f * radius) {
+                fitCrescentColor(m, clean, atlas.colors, atlas.valid);
+                if (m.response.crescent) {
+                    // Increase sampling of the outer arc for the residual.
+                    // Local registration already includes some of this terrain.
+                    Mat color, safe, light;
+                    GaussianBlur(aligned(clean, m, float(scale)), color, Size(), std::max(1., std::max(w, h) / 360.));
+                    erode(valid, safe, Mat::ones(9, 9, CV_8U));
+                    resize(m.response.crescent->light, light, clean.size());
+                    int step = std::max(4, cvRound(radius / 55));
+                    for (int y = step / 2; y < h; y += step)
+                        for (int x = step / 2; x < w; x += step) {
+                            Point p(x, y);
+                            if (!safe.at<uchar>(p))
+                                continue;
+                            auto ll = lunarCoordinate(m, p);
+                            if (!ll)
+                                continue;
+                            double z;
+                            auto xy = project(*ll, {}, &z);
+                            auto at = xy * (1152 * .477) + Point2d(575.5, 575.5);
+                            if (z < .16 || xy.dot(xy) < .92 * .92 || !atlas.valid.at<uchar>(Point(at)))
+                                continue;
+                            auto v = color.at<V3>(p);
+                            if (std::min({v[0], v[1], v[2]}) < .025f * m.peak)
+                                continue;
+                            V2 ratios(std::log(v[0] / v[1]), std::log(v[2] / v[1]));
+                            float level = std::log(std::clamp(light.at<float>(p) / m.peak, .09f, .9f) / .3f);
+                            m.rimSamples.push_back({ratios, atlas.colors.at<V2>(Point(at)), p, at, level});
+                        }
+                    fitCrescentResidual(m, clean.size());
+                }
+                // Apply high display gain at the spatial scale of the fit.
+                // The manual smoothing setting remains independent.
+                if (m.response.crescent)
+                    m.response.crescent->sigma = std::min(30.f, std::max(im.raw.cols, im.raw.rows) / 360.f);
+            }
+            if (!m.monochrome && !m.response.colored() && radius > .8f * std::max(w, end)) {
+                auto &optics = m.aberration;
+                float sigma = std::clamp(float(2.5 * m.smoothing * scale), 1.f, 3.f);
+                optics.radius = std::min(10.f, float(1.25 * sigma / scale));
+                Mat planes[3], sample;
+                GaussianBlur(aligned(clean, m, float(scale)), sample, Size(), sigma);
+                split(sample, planes);
+                for (int j = 0; j < 2; ++j)
+                    optics.bands[j] = fitBandResponse(planes[1], planes[2 * j], valid,
+                                                      optics.radius * float(scale));
+            }
+        }
         im.models.push_back(m);
         im.centers.push_back(
             {std::clamp(center.x, 0.f, float(w - 1)), std::clamp(center.y, 0.f, float(end - 1))});
@@ -948,7 +1197,6 @@ static Image identify(Image im, const Path &reference, Confirm confirm) {
         m = baseline;
         return fallback();
     }
-    m = im.models.front();
     // Integrate coverage across the measured limb instead of quantizing the
     // feather to a handful of distances on the pixel grid. Never extend a label.
     Mat coverage, visible = im.labels != 0;
@@ -968,12 +1216,24 @@ static Image identify(Image im, const Path &reference, Confirm confirm) {
         t = std::max(t, keep);
         v = std::max(1.f / 255, t * t * (3 - 2 * t));
     });
+    for (size_t i = 0; i < im.models.size(); ++i) {
+        auto &r = im.models[i].response;
+        if (r.colored()) {
+            Mat mask = (im.labels == int(i + 1)) & (im.alpha >= .99999f);
+            mask.convertTo(mask, CV_16U, 257);
+            MoonHistogram h(clean, mask);
+            if (h.count >= 512)
+                r.median = h.percentile(50);
+        }
+    }
+    m = im.models.front();
     return im;
 }
 // Rebuild from the immutable preview, leaving undo snapshots and reported masks alone.
-static bool refit(std::shared_ptr<Image> &image, const Capture &capture, bool useCGI) {
+static bool refit(std::shared_ptr<Image> &image, const Capture &capture, bool useCGI,
+                  bool legacyRegional = false) {
     const auto &prev = image->fittedCapture;
-    if ((image->useCGI == useCGI && capture.when == prev.when &&
+    if ((image->useCGI == useCGI && image->legacyRegional == legacyRegional && capture.when == prev.when &&
          (capture.when.empty() || (capture.lat == prev.lat && capture.lon == prev.lon &&
                                    capture.elevation == prev.elevation))) ||
         image->models.empty())
@@ -983,6 +1243,7 @@ static bool refit(std::shared_ptr<Image> &image, const Capture &capture, bool us
     Image next = *image;
     next.fittedCapture = capture;
     next.useCGI = useCGI;
+    next.legacyRegional = legacyRegional;
     next.model = Model{};
     next.model.footer = image->model.footer;
     next.models.clear();
@@ -1001,7 +1262,7 @@ void updateGeometry(Album &a) {
         if ((f.post && f.image->useCGI == a.useCGI) || !f.manual.empty())
             continue;
         bool automatic = f.labels.data == f.image->labels.data;
-        if (!refit(f.image, f.capture, a.useCGI))
+        if (!refit(f.image, f.capture, a.useCGI, f.legacyRegional))
             continue;
         f.refreshPalette();
         f.savedPose.reset();
@@ -1070,6 +1331,87 @@ static Frame frameOf(const Image &im, const Controls &cfg) {
     f.method = im.model.partial ? "partial" : "lroc";
     return f;
 }
+static Frame initialFrame(std::shared_ptr<Image> image) {
+    Controls cfg;
+    cfg.resetAppearance();
+    cfg.automatic = true;
+    cfg.spatial = true;
+    cfg.defringe = true;
+    Frame f = frameOf(*image, cfg);
+    f.post = false;
+    f.image = std::move(image);
+    f.resetPalette();
+    return f;
+}
+// Temporary palette proof. The composite already has its final luminance and
+// colour balance. Use the look renderer only, without opening another photo,
+// inferring a transfer curve, or requiring a successful landmark fit.
+Frame bandPaletteFrame(Mat bgr, int palette) {
+    auto im = std::make_shared<Image>();
+    cvtColor(bgr, im->raw, COLOR_BGR2RGB);
+    bgr.release();
+    im->encoding = "srgb";
+    preparePreview(*im);
+    im->alpha = luminance(im->preview);
+    double peak;
+    minMaxLoc(im->alpha, nullptr, &peak);
+    im->alpha.forEach<float>([&](float &v, const int *) {
+        v = unit(float(v / std::max(1.e-6, .04 * peak)));
+    });
+    // Keep a soft foreground mask for the black-sky negative preset, even
+    // if the bands did not have enough landmarks for WAC2 registration.
+    im->labels = (im->alpha > 0) / 255;
+    auto moments = cv::moments(im->alpha);
+    if (moments.m00 > 0)
+        im->centers.emplace_back(moments.m10 / moments.m00, moments.m01 / moments.m00);
+    Frame f = initialFrame(std::move(im));
+    f.mode(true);
+    f.only = false;
+    f.edit().choosePalette(palette);
+    return f;
+}
+// Desktop only. The palette proof and editor share immutable pixels and
+// preview, but the editor also needs a source for masks, orientation, report
+// verification and original-pixel export. Measure on the neutral master once,
+// before showing the gallery, without applying a second calibration.
+void prepareBandWorkspace(Frame &frame, const BandFiles &sources) {
+    Image im;
+    im.bandSources = sources;
+    im.raw = im.original = frame.image->raw;
+    im.preview = frame.image->preview;
+    im.tiff = true;
+    im.encoding = "srgb";
+    im.icc.assign(std::begin(srgbProfile), std::end(srgbProfile));
+    im.fingerprint = fingerprint(im, im.raw);
+    auto measured = identify(std::move(im), dataFile("lroc.dat"), [](int) { return true; });
+    auto editor = initialFrame(std::make_shared<Image>(std::move(measured)));
+    editor.encoding = 2;
+    editor.mode(true);
+    editor.only = false;
+    editor.edit() = frame.edit();
+    frame = std::move(editor);
+}
+// Feed the same sRGB pixels as the direct TIFF into the desktop WAC2 path.
+// No temporary file and no date or encoding inference from a generated name.
+std::optional<Frame> compositeFrame(const Mat &bgr) {
+    CV_Assert(bgr.type() == CV_16UC3);
+    Image im;
+    cvtColor(bgr, im.raw, COLOR_BGR2RGB);
+    im.encoding = "srgb";
+    preparePreview(im);
+    auto found = identify(std::move(im), dataFile("lroc.dat"), [](int) { return true; });
+    const auto &m = found.model;
+    if (found.models.size() != 1 || found.eclipse || m.profile != "WAC2" ||
+        !m.geodetic || m.monochrome || m.response.crescent)
+        return std::nullopt;
+    // Weak IR/L/UV ratios can pass the ordinary WAC2 fit without triggering
+    // the pre-coloured image detector. Require both its neutral-field test
+    // and improvement over the raw ratios. Never accept the weak-fit matrix.
+    if (m.response.colored() ? !m.response.validated
+                             : m.fallback || m.samples.size() < 100 || !(m.after < .9f * m.before))
+        return std::nullopt;
+    return initialFrame(std::make_shared<Image>(std::move(found)));
+}
 Frame loadFrame(const Path &file, const Path &data, Confirm ask, int encoding, bool post) {
     bool fallback = false;
     auto check = [&](int n) {
@@ -1080,15 +1422,7 @@ Frame loadFrame(const Path &file, const Path &data, Confirm ask, int encoding, b
         return ask && ask(n);
     };
     auto image = std::make_shared<Image>(open(file, data / L"lroc.dat", false, check, encoding));
-    Controls cfg;
-    cfg.resetLight();
-    cfg.automatic = true;
-    cfg.spatial = true;
-    cfg.defringe = true;
-    Frame f = frameOf(*image, cfg);
-    f.post = false;
-    f.image = image;
-    f.resetPalette();
+    Frame f = initialFrame(image);
     f.encoding = encoding;
     if (fallback) {
         f.only = false;
@@ -1164,7 +1498,7 @@ static float brightLevel(float y, float level, const V3 &sum, float strength) {
     return linearize(unit(v + strength * delta));
 }
 
-static V3 recolor(V2 c, float light, bool guard = false) {
+static V3 recolor(V2 c, float light, float guard = 0) {
     V3 rgb(std::exp(std::clamp(c[0], -8.f, 8.f)), 1, std::exp(std::clamp(c[1], -8.f, 8.f)));
     rgb *= light / rgb.dot(Y);
     float excursion = std::max({rgb[0], rgb[1], rgb[2]}) - light;
@@ -1173,9 +1507,12 @@ static V3 recolor(V2 c, float light, bool guard = false) {
         // Bring only near-white channel excursions towards neutral at fixed Y.
         float room = std::max(.865f - light, .42f * (1 - light));
         float w = unit((light - .38f) / .1f);
-        scale += w * w * (3 - 2 * w) * (highlightScale(1 - room, excursion) - scale);
+        scale += guard * w * w * (3 - 2 * w) * (highlightScale(1 - room, excursion) - scale);
     }
     return V3::all(light) + (rgb - V3::all(light)) * scale;
+}
+V3 classicColor(V2 chroma, float light, float gain) {
+    return recolor((paletteMatrix[classicPalette] * chroma) * gain, light);
 }
 static V2 ratios(V3 q) {
     float g = std::max(q[1], 1e-7f);
@@ -1265,18 +1602,41 @@ float balanceMidtones(Curve &master, const MoonHistogram &h, int target) {
     return amount;
 }
 
+float ColorResponse::stretchGain(float peak, const Controls &cfg) const {
+    if (!cfg.stretch)
+        return 1;
+    if (!colored() || !median)
+        return toneGain(peak);
+    // Invert T_g(Y) at the measured median. Allow mild compression for a
+    // bright processed image, and never lift it more than a fresh exposure.
+    float y = linearize(median / 255.f);
+    float target = linearize((cfg.balanceActive() ? cfg.moonTarget : balancedTarget) / 255.f);
+    return std::clamp(target * (1 - y) / (y * (1 - target)), .72f,
+                      std::min(1.8f, toneGain(peak)));
+}
+
+V2 ColorResponse::enhance(V2 x) const {
+    // A monotone radial shoulder keeps the hue of stronger local colours.
+    // Bound their excursion before applying the user's palette and gain.
+    constexpr float slope = maxGain, limit = .10f;
+    float gain = slope / std::sqrt(1.f + x.dot(x) * (slope * slope / (limit * limit)));
+    return x * (1 + (localGain - 1) / (slope - 1) * (gain - 1));
+}
+
 static Mat processStrip(const Mat &input, const Mat &alpha, const Model &m, const Controls &cfg,
                         bool post, float scale, Size size, int top, double rimSigma, int left = 0) {
-    float sigma = std::min(36.f, cfg.sigma * (cfg.automatic ? m.smoothing : 1)) * scale;
-    float gain = cfg.stretch && !post ? toneGain(m.peak) : 1;
+    float sigma = m.chromaSigma(cfg, post) * scale;
+    const auto response = m.responseFor(cfg, post);
+    float gain = post ? 1 : response.stretchGain(m.peak, cfg);
     Mat clean, blurred, luma, support, inner, field, edge, levels, joint;
     const bool spectral =
         !post && cfg.anchor && cfg.spatial && cfg.gradient != 2 && m.spectral.has_value();
     if (!post) {
+        Mat signal = repairBorder(input, m, scale, size, left, top);
         if (cfg.sky)
-            cv::max(input - Scalar(m.sky[0], m.sky[1], m.sky[2]), 0, clean);
+            cv::max(signal - Scalar(m.sky[0], m.sky[1], m.sky[2]), 0, clean);
         else
-            clean = input;
+            clean = signal;
         if (cfg.align)
             clean = aligned(clean, m, scale);
         luma = luminance(clean);
@@ -1284,33 +1644,62 @@ static Mat processStrip(const Mat &input, const Mat &alpha, const Model &m, cons
             GaussianBlur(clean, blurred, Size(), sigma);
         else
             blurred = clean;
+        if (m.aberration.enabled(cfg, post)) {
+            // The aligned luminance above remains untouched, including at
+            // sigma zero where clean and blurred initially share storage.
+            Mat planes[3], corrected;
+            split(blurred, planes);
+            for (int j = 0; j < 2; ++j)
+                correctBand(planes[1], planes[2 * j], m.aberration.bands[j],
+                            m.aberration.radius * scale);
+            merge(planes, 3, corrected);
+            blurred = corrected;
+        }
         GaussianBlur(luma, support, Size(), std::max(.65f, 2.5f * scale));
         if (!m.jointField.empty())
             warpAffine(m.jointField, joint,
                        Matx23d(size.width / 96., 0, -left, 0, size.height / 96., -top),
                        input.size(), INTER_LINEAR, BORDER_REPLICATE);
-        if (spectral)
+        if (response.crescent) {
+            const auto &map = response.crescent->light;
+            double sx = double(size.width) / map.cols, sy = double(size.height) / map.rows;
+            warpAffine(map, levels, Matx23d(sx, 0, .5 * (sx - 1) - left, 0, sy, .5 * (sy - 1) - top),
+                       input.size(), INTER_LINEAR, BORDER_REPLICATE);
+            const auto &bias = response.crescent->residual;
+            if (!bias.empty()) {
+                sx = double(size.width) / bias.cols;
+                sy = double(size.height) / bias.rows;
+                warpAffine(bias, field, Matx23d(sx, 0, .5 * (sx - 1) - left, 0, sy, .5 * (sy - 1) - top),
+                           input.size(), INTER_LINEAR, BORDER_REPLICATE);
+            }
+        } else if (spectral)
             GaussianBlur(luma, levels, Size(),
                          std::max(1., std::max(size.width, size.height) / 360.));
-        else if (cfg.spatial && cfg.anchor && !m.field.empty()) {
+        else if (cfg.spatial && cfg.anchor && !response.colored() && !m.field.empty()) {
             if (cfg.gradient != 2 && m.exposureGain > 0)
                 GaussianBlur(luma, levels, Size(),
                              std::max(1., std::max(size.width, size.height) / 360.));
-            warpAffine(m.field, field,
+            warpAffine(response.field.empty() ? m.field : response.field, field,
                        Matx23d(size.width / 48., 0, -left, 0, size.height / 48., -top),
                        input.size(), INTER_LINEAR, BORDER_REPLICATE);
         }
     }
     auto calibratedChroma = [&](int y, int x) {
         V2 chroma = ratios(blurred.at<V3>(y, x));
-        V2 corrected =
-            cfg.anchor ? m.transform * (chroma - m.center) + m.target : chroma - m.center;
-        if (!field.empty())
+        V2 corrected = response.active()  ? response.correct(chroma)
+                       : cfg.anchor       ? m.transform * (chroma - m.center) + m.target
+                                          : chroma - m.center;
+        if (!field.empty() && !response.crescent)
             corrected += field.at<V2>(y, x);
         if (!levels.empty()) {
             float logY = std::log(std::clamp(levels.at<float>(y, x) / m.peak, .09f, .9f) / .3f);
             V3 b(1, 2.f * (x + left) / size.width - 1, 2.f * (y + top) / size.height - 1);
-            if (spectral) {
+            if (response.crescent) {
+                auto &phase = *response.crescent;
+                corrected = phase.displayColor(corrected + phase.offset(b[1], b[2], logY));
+                if (!field.empty())
+                    corrected = phase.applyResidual(corrected, field.at<V3>(y, x));
+            } else if (spectral) {
                 const auto z = spectralBasis(chroma - m.center, b[1], b[2], logY);
                 corrected = m.spectral->t() * z;
             } else
@@ -1318,6 +1707,8 @@ static Mat processStrip(const Mat &input, const Mat &alpha, const Model &m, cons
         }
         if (!joint.empty())
             corrected += joint.at<V2>(y, x);
+        if (response.localGain > 1)
+            corrected = response.enhance(corrected);
         return chroma + cfg.strength * (corrected - chroma);
     };
     Mat correctedMap;
@@ -1381,7 +1772,12 @@ static Mat processStrip(const Mat &input, const Mat &alpha, const Model &m, cons
             V2 chroma = edge.empty() ? calibratedChroma(y, x) : correctedMap.at<V2>(y, x);
             if (!edge.empty() && edge.at<float>(y, x) < 2.55f) {
                 auto q = inner.at<V3>(y, x);
-                if (q[2] > 1e-4f) {
+                // Small differences in the measured diameter can move one
+                // pixel across the old binary threshold. Fade in the estimate
+                // as support becomes reliable, keeping old reports exact.
+                float confidence = cfg.smoothEdges ? transition((q[2] - .5e-4f) / 1.e-4f)
+                                                   : float(q[2] > 1.e-4f);
+                if (confidence > 0) {
                     V2 delta = V2(q[0], q[1]) * (1.f / q[2]) - chroma;
                     float t = unit((2.55f - edge.at<float>(y, x)) / 1.6f);
                     t = t * t * (3 - 2 * t);
@@ -1389,7 +1785,7 @@ static Mat processStrip(const Mat &input, const Mat &alpha, const Model &m, cons
                     // without pushing the rim toward a global grey before inversion.
                     float fringe = unit((std::sqrt(delta.dot(delta)) - .008f) / .035f);
                     float mix = cfg.limb == 1 ? fringe : cfg.limb == 2 ? 1.f : .9f + .1f * fringe;
-                    chroma += delta * (t * mix);
+                    chroma += delta * (t * mix * confidence);
                 }
             }
             float l = luma.at<float>(y, x);
@@ -1399,9 +1795,12 @@ static Mat processStrip(const Mat &input, const Mat &alpha, const Model &m, cons
                     l += (q[0] / q[1] - l) * unit(3 * (1 - alpha.at<ushort>(index) / 65535.f));
             }
             float level = gain * l / (1 + (gain - 1) * l);
-            bool interior = alpha.at<ushort>(index) == 65535;
-            if (interior && !neighborhood.empty())
-                level = brightLevel(l, level, neighborhood.at<V3>(index), cfg.highlightRelief);
+            // Smooth the last 1/1024 of mask coverage to avoid a full
+            // highlight correction switching on a one-count rounding change.
+            int missing = 65535 - alpha.at<ushort>(index);
+            float interior = cfg.smoothEdges ? transition(1 - missing / 64.f) : float(!missing);
+            if (interior > 0 && !neighborhood.empty())
+                level = brightLevel(l, level, neighborhood.at<V3>(index), cfg.highlightRelief * interior);
             float fade = cfg.protect ? unit((support.at<float>(y, x) / m.peak - .025f) / .055f) *
                                            unit(l / (.025f * m.peak))
                                      : 1;
@@ -1413,7 +1812,7 @@ static Mat processStrip(const Mat &input, const Mat &alpha, const Model &m, cons
                    (cfg.saturation * fade * (cfg.invert == 1 ? -1 : 1));
             for (float &v : c.val)
                 v = std::clamp(v, -5.f, 5.f);
-            p = recolor(c, level, interior && cfg.highlightGuard && cfg.invert < 2);
+            p = recolor(c, level, cfg.highlightGuard && cfg.invert < 2 ? interior : 0.f);
         }
         if (cfg.order) {
             auto q = p;
@@ -1450,19 +1849,13 @@ static double rimSigma(const Image &im, bool full) {
     // The mask is measured in preview pixels, then enlarged for native exports.
     return full ? std::clamp(1.65 * im.raw.cols / im.preview.cols, 1.65, 8.) : 1.65;
 }
-static const Model &modelFor(const Frame &f, int id) {
-    auto &im = *f.image;
-    return f.calibrated                     ? *f.calibrated
-           : id && id <= int(im.models.size()) ? im.models[id - 1]
-                                               : im.model;
-}
 static Curve previewCurve(const Frame &f, int id) {
     const auto &cfg = f.looks[id];
     if (f.post || !f.count() || !cfg.balanceActive())
         return lineCurve;
     const auto &im = *f.image;
     Mat mask = opacity(f, false, id);
-    Mat base = processStrip(im.preview, mask, modelFor(f, id), cfg, false,
+    Mat base = processStrip(im.preview, mask, f.modelAt(id), cfg, false,
                             float(im.preview.cols) / im.raw.cols, im.preview.size(), 0,
                             rimSigma(im, false));
     return meter(base, mask, cfg);
@@ -1496,6 +1889,9 @@ static V3 composite(V3 src, V3 result, ushort a, bool limited, bool isolated, bo
 Mat limbDetail(const Frame &f, Rect area) {
     auto &im = *f.image;
     int pad = 160;
+    const auto &optics = f.modelAt(f.active).aberration;
+    if (optics.enabled(f.edit(), f.post))
+        pad += cvCeil(8 * optics.radius);
     Rect region = (area + Size(2 * pad, 2 * pad) - Point(pad, pad)) & Rect({}, im.raw.size());
     Mat src = decode(im.raw(region), im.linear);
     auto alpha = opacity(f, false, f.active);
@@ -1503,7 +1899,7 @@ Mat limbDetail(const Frame &f, Rect area) {
     double sx = double(im.raw.cols) / alpha.cols, sy = double(im.raw.rows) / alpha.rows;
     warpAffine(alpha, mask, Matx23d(sx, 0, .5 * sx - .5 - region.x, 0, sy, .5 * sy - .5 - region.y),
                region.size(), INTER_LINEAR, BORDER_REPLICATE);
-    auto &m = modelFor(f, f.active);
+    auto &m = f.modelAt(f.active);
     auto result = processStrip(src, mask, m, f.edit(), false, 1, im.raw.size(), region.y,
                                rimSigma(im, true), region.x);
     finishStrip(result, mask, f.edit(), previewCurve(f, f.active));
@@ -1560,6 +1956,10 @@ Mat develop(const Frame &f, bool full, bool linear, int target, bool isolated) {
         for (int i = 0; i <= f.count(); i++)
             if (f.visited[i]) {
                 auto &c = f.looks[i];
+                const auto &model = f.modelAt(i);
+                float sigma = model.chromaSigma(c, f.post);
+                if (model.aberration.enabled(c, f.post))
+                    pad = std::max(pad, 12 + cvCeil(8 * model.aberration.radius + 4 * sigma));
                 if (c.highlightRelief > 0 && !f.post)
                     pad = std::max(pad, 48);
                 if (c.invert >= 2 && !f.post)
@@ -1567,8 +1967,7 @@ Mat develop(const Frame &f, bool full, bool linear, int target, bool isolated) {
                 pad = std::max(
                     pad,
                     10 + std::max(size.width, size.height) / 88 +
-                        int(std::ceil(4 * std::max(c.sigma * (c.automatic ? im.model.smoothing : 1),
-                                                   c.defringe ? 22.f : 2.5f))));
+                        cvCeil(4 * std::max(sigma, c.defringe ? 22.f : 2.5f)));
             }
         int top = std::max(0, first - pad), bottom = std::min(last + pad, size.height);
         Mat input = full ? decode(im.raw.rowRange(top, bottom), im.linear) : im.preview;
@@ -1583,7 +1982,7 @@ Mat develop(const Frame &f, bool full, bool linear, int target, bool isolated) {
                 mask = alpha.clone();
                 mask.setTo(0, ids.rowRange(top, bottom) != i);
             }
-            const Model &model = modelFor(f, i);
+            const Model &model = f.modelAt(i);
             if (limited && !countNonZero(mask))
                 continue;
             Mat base =
