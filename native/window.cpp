@@ -3,6 +3,7 @@
 #include <opencv2/geometry.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+#ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -11,14 +12,19 @@
 #include <gdiplus.h>
 #include <shellapi.h>
 #include <commdlg.h>
+#include <shlobj.h>
+#else
+#import <AppKit/AppKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#endif
 #include <thread>
 #include <map>
 #include <deque>
 #include <numeric>
 #include <condition_variable>
-#include <shlobj.h>
 #include <fstream>
 #include <cwchar>
+#include <cwctype>
 #include <algorithm>
 #include <cmath>
 
@@ -27,6 +33,22 @@ using std::to_wstring;
 using std::vector;
 using std::wstring;
 using Action = std::function<void()>;
+#ifdef _WIN32
+constexpr UINT complete = WM_APP + 1, askChoice = WM_APP + 2;
+#else
+using HDC = CGContextRef;
+using COLORREF = uint32_t;
+using UINT = unsigned;
+struct RECT { int left, top, right, bottom; };
+constexpr COLORREF RGB(int r, int g, int b) { return r | (g << 8) | (b << 16); }
+constexpr int GetRValue(COLORREF c) { return c & 255; }
+constexpr int GetGValue(COLORREF c) { return (c >> 8) & 255; }
+constexpr int GetBValue(COLORREF c) { return (c >> 16) & 255; }
+constexpr UINT DT_LEFT = 0, DT_CENTER = 1, DT_RIGHT = 2, DT_WORDBREAK = 16;
+constexpr int VK_RETURN = 13, VK_ESCAPE = 27, VK_SPACE = 32, VK_TAB = 9, VK_DELETE = 127,
+              VK_LEFT = 256, VK_UP = 257, VK_RIGHT = 258, VK_DOWN = 259, VK_F11 = NSF11FunctionKey,
+              VK_OEM_PLUS = '=', VK_ADD = '+', VK_OEM_MINUS = '-', VK_SUBTRACT = '_';
+#endif
 constexpr COLORREF bg = RGB(21, 23, 27), band = RGB(25, 28, 32), head = RGB(27, 30, 35),
                    sheet = RGB(14, 16, 20), ink = RGB(225, 230, 238), muted = RGB(162, 173, 189),
                    blue = RGB(158, 198, 255), line = RGB(52, 57, 67), accent = RGB(33, 54, 80),
@@ -36,26 +58,26 @@ constexpr COLORREF body = RGB(23, 25, 29), hoverFill = RGB(42, 48, 57), disabled
                    entryText = RGB(184, 215, 255), entryBorder = RGB(57, 62, 71),
                    entryFocus = RGB(128, 180, 253), knob = RGB(237, 243, 255);
 constexpr COLORREF channels[] = {RGB(255, 130, 126), RGB(105, 218, 176), RGB(123, 182, 255)};
-constexpr UINT complete = WM_APP + 1, askChoice = WM_APP + 2;
 constexpr wchar_t title[] = L"MoonPalette " MP_VERSION_W L"  彩月调色盘 ©10deg";
 RECT box(int l, int t, int w, int h) {
     return {l, t, l + w, t + h};
 }
 bool inside(RECT r, int x, int y) {
-    return PtInRect(&r, {x, y});
+    return x >= r.left && x < r.right && y >= r.top && y < r.bottom;
 }
 // Layout and input use 96-dpi units. Round shared edges once and render the
 // glyphs directly into the physical back buffer, without resampling the UI.
 static int screenDpi = 96;
 static int physical(int n) {
-    return MulDiv(n, screenDpi, 96);
+    return int(std::lround(double(n) * screenDpi / 96));
 }
 static int logical(int n) {
-    return MulDiv(n, 96, screenDpi);
+    return int(std::lround(double(n) * 96 / screenDpi));
 }
 static RECT device(RECT r) {
     return {physical(r.left), physical(r.top), physical(r.right), physical(r.bottom)};
 }
+#ifdef _WIN32
 static void clipTo(HDC dc, int x, int y, int r, int b) {
     IntersectClipRect(dc, physical(x), physical(y), physical(r), physical(b));
 }
@@ -162,6 +184,9 @@ void text(HDC dc, RECT r, const wstring &s, int size, COLORREF c = ink, int weig
     DrawTextW(dc, s.c_str(), int(s.size()), &r, flags);
     SelectObject(dc, old);
 }
+#else
+#include "macos/drawing.hpp"
+#endif
 void bitmap(HDC dc, RECT r, const cv::Mat &source) {
     r = device(r);
     const int w = r.right - r.left, h = r.bottom - r.top;
@@ -186,6 +211,7 @@ void bitmap(HDC dc, RECT r, const cv::Mat &source) {
         cv::warpAffine(source, img, map, cv::Size(r.right - r.left, r.bottom - r.top),
                        cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE);
     }
+#ifdef _WIN32
     BITMAPINFO info{};
     auto &b = info.bmiHeader;
     b.biSize = sizeof(b);
@@ -198,6 +224,9 @@ void bitmap(HDC dc, RECT r, const cv::Mat &source) {
     SetBrushOrgEx(dc, 0, 0, nullptr);
     StretchDIBits(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, 0, 0, img.cols, img.rows,
                   img.data, &info, DIB_RGB_COLORS, SRCCOPY);
+#else
+    blit(dc, img, r.left, r.top, false);
+#endif
 }
 enum Symbol {
     Sidebar,
@@ -308,6 +337,7 @@ static wstring num(double value, int places = 0) {
     swprintf(buf, 80, L"%.*f", places, value);
     return buf;
 }
+#ifdef _WIN32
 static void stroke(HDC dc, int ax, int ay, int bx, int by, COLORREF color, int w = 1) {
     auto pen = CreatePen(PS_SOLID, physical(w), color);
     auto old = SelectObject(dc, pen);
@@ -316,9 +346,10 @@ static void stroke(HDC dc, int ax, int ay, int bx, int by, COLORREF color, int w
     SelectObject(dc, old);
     DeleteObject(pen);
 }
+#endif
 static void card(HDC dc, RECT r, COLORREF fill = sheet, COLORREF edge = line, int radius = 6) {
     rect(dc, r, edge, radius);
-    InflateRect(&r, -1, -1);
+    r = {r.left + 1, r.top + 1, r.right - 1, r.bottom - 1};
     rect(dc, r, fill, radius - 1);
 }
 static void contain(HDC dc, RECT r, const cv::Mat &img) {
@@ -366,7 +397,14 @@ enum class Page {
     Confirm
 };
 struct View {
+#ifdef _WIN32
     HWND win{}, editBox{};
+#else
+    __weak NSView *win = nil;
+    NSTextField *editBox = nil;
+    NSTimer *repaintTimer = nil, *toastTimer = nil;
+    void captureImage();
+#endif
     HDC dc{};
     Path data, shot, storage, opening;
     Album doc;
@@ -388,7 +426,8 @@ struct View {
     bool showMask = true, space = false, autoSum = true, reorder = false, moved = false;
     int histX = -1, histY = 53, histW = 273, histH = 146, bin = -1;
     bool histChannel[3] = {true, true, true};
-    int viewMode = 0, curve = 0, mixer = 1, balance = 0, wheels = 0, hue = 0, point = -1;
+    int viewMode = 0, lastSingle = 0;
+    int curve = 0, mixer = 1, balance = 0, wheels = 0, hue = 0, point = -1;
     int order[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
     bool folded[9]{};
     int draggingPanel = -1;
@@ -434,10 +473,40 @@ struct View {
         if (worker.joinable())
             worker.join();
     }
+#ifdef _WIN32
     void redraw() { InvalidateRect(win, nullptr, FALSE); }
+    void timer(int type, int ms = 0) {
+        if (ms)
+            SetTimer(win, type, ms, nullptr);
+        else
+            KillTimer(win, type);
+    }
+    bool ask(const wchar_t *message, bool cancelDefault = true) {
+        return MessageBoxW(win, message, title, MB_YESNO | (cancelDefault ? MB_DEFBUTTON2 : 0)) == IDYES;
+    }
+    void homePage() {
+        ShellExecuteW(win, L"open", L"https://github.com/10deg/MoonPalette", nullptr, nullptr,
+                      SW_SHOWNORMAL);
+    }
+#else
+    void redraw() { win.needsDisplay = YES; }
+    void timer(int type, int ms = 0);
+    bool ask(const wchar_t *message, bool cancelDefault = true);
+    void homePage() {
+        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://github.com/10deg/MoonPalette"]];
+    }
+#endif
+    void tick(int type) {
+        if (type == 1 && dirty)
+            refresh();
+        if (type == 7) {
+            message.clear();
+            redraw();
+        }
+    }
     void say(wstring s) {
         message = std::move(s);
-        SetTimer(win, 7, 5200, nullptr);
+        timer(7, 5200);
         redraw();
     }
     void remember() {
@@ -478,7 +547,7 @@ struct View {
     }
     void update() {
         dirty = true;
-        SetTimer(win, 1, 24, nullptr);
+        timer(1, 24);
         redraw();
     }
     void histogram() {
@@ -495,7 +564,7 @@ struct View {
     }
     void refresh(bool original = false) {
         dirty = false;
-        KillTimer(win, 1);
+        timer(1);
         if (!loaded()) {
             before.release();
             after.release();
@@ -604,6 +673,7 @@ struct View {
         blend(img, x, y);
     }
     void blend(const cv::Mat &img, int x, int y) {
+#ifdef _WIN32
         BITMAPINFO info{};
         auto &b = info.bmiHeader;
         b.biSize = sizeof(b);
@@ -623,6 +693,9 @@ struct View {
         SelectObject(src, old);
         DeleteObject(bmp);
         DeleteDC(src);
+#else
+        blit(dc, img, physical(x), physical(y), true);
+#endif
     }
     void tool(RECT r, int symbol, wstring tip, Action cb, bool on = false) {
         if (on)
@@ -693,6 +766,7 @@ struct View {
         icon(box(r.right - 22, r.top, 18, height(r)), Down, muted, 13);
         hit(r, [=] { menu(r, names, sel, fn, names.size() >= 25 ? 303 : 175); });
     }
+#ifdef _WIN32
     void finishEdit(bool accept) {
         if (!editBox)
             return;
@@ -721,6 +795,10 @@ struct View {
         SetFocus(editBox);
         SendMessageW(editBox, EM_SETSEL, 0, -1);
     }
+#else
+    void finishEdit(bool accept);
+    void edit(RECT r, const wstring &value, std::function<void(wstring)> fn);
+#endif
     void field(RECT r, const wstring &v, std::function<void(wstring)> cb) {
         card(dc, r, sheet, inside(r, mx, my) ? entryFocus : entryBorder, 5);
         label(r, v, entryText, 12, 400, DT_CENTER);
@@ -908,12 +986,16 @@ struct View {
             rect(dc, box(tx - 3, ty - 3, 6, 6), ink, 3);
         }
         {
+#ifdef _WIN32
             Gdiplus::Graphics g(dc);
             g.ScaleTransform(screenDpi / 96.f, screenDpi / 96.f);
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             Gdiplus::Pen rim(paintColor(black), 3), ring(paintColor(knob), 1.6f);
             g.DrawEllipse(&rim, cx - 4, cy - 4, 9, 9);
             g.DrawEllipse(&ring, cx - 4, cy - 4, 9, 9);
+#else
+            wheelRing(dc, cx, cy);
+#endif
         }
         hit(box(x - radius, y - radius, 2 * radius, 2 * radius), [this, x, y, index, radius] {
             activeWheel = index;
@@ -1144,6 +1226,7 @@ struct View {
                                         : g.levels[j]) /
                                 255);
                 {
+#ifdef _WIN32
                     Gdiplus::Graphics g(dc);
                     g.ScaleTransform(screenDpi / 96.f, screenDpi / 96.f);
                     g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
@@ -1158,6 +1241,9 @@ struct View {
                     Gdiplus::Pen pen(paintColor(muted));
                     g.FillPolygon(&fill, shape, 5);
                     g.DrawPolygon(&pen, shape, 5);
+#else
+                    levelHandle(dc, a, y, j);
+#endif
                 }
                 hit(box(a - 7, y + 5, 15, 19), [=] {
                     remember();
@@ -1633,6 +1719,18 @@ struct View {
         });
     }
     bool rotationDirty = false;
+    // Single views and the sliding comparison have identical canvas geometry.
+    // Preserve the exact zoom and pan when inspecting the same patch of the Moon.
+    void selectView(int mode) {
+        if (viewMode <= 1)
+            lastSingle = viewMode;
+        bool resize = mode != viewMode && (mode >= 3 || viewMode >= 3);
+        viewMode = mode;
+        if (resize)
+            fit();
+        else
+            redraw();
+    }
     void viewer() {
         if (after.empty())
             return;
@@ -1737,26 +1835,24 @@ struct View {
         }
         if (orientTray)
             orientationPanel();
-        card(dc, box(left - 80, y, 70, 36), bg);
-        tool(
-            box(left - 76, y + 4, 30, 28), Picture, L"处理结果 · 按住空格查看原图",
-            [this] {
-                viewMode = 0;
-                redraw();
-            },
-            viewMode == 0);
-        auto anchor = box(left - 44, y + 4, 30, 28);
-        tool(
-            anchor,
-            viewMode == 2   ? Split
-            : viewMode == 4 ? Stacked
-                            : Compare,
-            L"切换对比方式 · 右键展开菜单",
-            [this] {
-                viewMode = viewMode == 4 ? 0 : std::max(2, viewMode + 1);
-                fit();
-            },
-            viewMode > 0);
+        card(dc, box(left - 114, y, 104, 36), bg);
+        bool comparing = viewMode >= 2;
+        bool original = comparing ? lastSingle == 1 : space || viewMode == 1;
+        RECT single = box(left - 110, y + 4, 64, 28);
+        if (!comparing)
+            card(dc, single, accent, checkedBorder, 4);
+        else if (inside(single, mx, my))
+            rect(dc, single, hoverFill, 4);
+        COLORREF tint = original ? ink : RGB(136, 224, 191);
+        icon(box(single.left + 5, single.top, 20, 28), Picture, tint);
+        label(box(single.left + 29, single.top, 32, 28), original ? L"原图" : L"效果", tint);
+        hit(single, [this] { selectView(viewMode >= 2 ? lastSingle : 1 - viewMode); },
+            comparing ? L"返回单图" : viewMode == 1 ? L"查看处理效果" : L"查看原图 · 按住空格临时对照");
+        tool(box(left - 44, y + 4, 30, 28),
+             viewMode == 2 ? Split : viewMode == 4 ? Stacked : Compare,
+             L"切换对比方式 · 右键展开菜单",
+             [this] { selectView(viewMode == 4 ? lastSingle : std::max(2, viewMode + 1)); },
+             comparing);
     }
     void filmstrip() {
         if (viewBottom == h)
@@ -1821,10 +1917,7 @@ struct View {
         auto home = take(tiny ? 30 : 32);
         card(dc, home, inside(home, mx, my) ? hoverFill : sheet);
         drawLogo(home.left + 1, 6, 29);
-        hit(home, [this] {
-            ShellExecuteW(win, L"open", L"https://github.com/10deg/MoonPalette", nullptr, nullptr,
-                          SW_SHOWNORMAL);
-        }, L"打开 MoonPalette 的 GitHub 主页");
+        hit(home, [this] { homePage(); }, L"打开 MoonPalette 的 GitHub 主页");
         auto more = take(18);
         icon(more, Down, ink, 14);
         hit(more, [this] { mainMenu(); }, L"更多操作");
@@ -1846,12 +1939,16 @@ struct View {
                    (joint ? 113 + gap : 0) - (automatic ? setupW + geoW + 2 * gap : 0);
         room = std::clamp(room, 29, 260);
         auto name = f().image->path.filename().wstring();
+#ifdef _WIN32
         auto old = SelectObject(dc, interfaceFont(dc, 13));
         auto measure = [&](const wstring &s) {
             SIZE size{};
             GetTextExtentPoint32W(dc, s.c_str(), int(s.size()), &size);
             return logical(size.cx) + 1;
         };
+#else
+        auto measure = [](const wstring &s) { return textWidth(s, 13); };
+#endif
         int nameW = measure(name);
         bool iconOnly = room < 72, withIcon = iconOnly || room >= std::min(145, nameW + 32);
         int padding = withIcon ? 32 : 10;
@@ -1859,7 +1956,9 @@ struct View {
         for (size_t n = name.size(); !iconOnly && n > 0 && measure(shown) > room - padding; --n)
             shown = name.substr(0, (n - 1) / 2) + L"…" + name.substr(name.size() - n / 2);
         auto file = take(iconOnly ? 29 : std::min(room, measure(shown) + padding));
+#ifdef _WIN32
         SelectObject(dc, old);
+#endif
         if (inside(file, mx, my))
             rect(dc, file, hoverFill, 4);
         if (withIcon)
@@ -1988,8 +2087,9 @@ struct View {
                 resetLayout();
         }
     }
-    vector<Path> picker(bool exporting = false, wstring ext = L"", wstring stem = L"",
-                        bool many = false, const wchar_t *caption = nullptr) {
+#ifdef _WIN32
+    vector<Path> pickFiles(bool exporting, const wstring &ext, wstring stem, bool many,
+                           const wchar_t *caption) {
         vector<wchar_t> path(65536);
         if (exporting) {
             stem += L"." + ext;
@@ -2014,11 +2114,34 @@ struct View {
         if (!(exporting ? GetSaveFileNameW(&p) : GetOpenFileNameW(&p)))
             return {};
         Path first(path.data());
+        auto q = path.data() + wcslen(path.data()) + 1;
+        if (!many || !*q)
+            return {first};
+        vector<Path> files;
+        for (; *q; q += wcslen(q) + 1)
+            files.push_back(first / q);
+        return files;
+    }
+#else
+    vector<Path> pickFiles(bool exporting, const wstring &ext, wstring stem, bool many,
+                           const wchar_t *caption);
+#endif
+    static bool suffixMatches(const Path &file, const wstring &ext) {
+        auto suffix = file.extension().wstring();
+        std::transform(suffix.begin(), suffix.end(), suffix.begin(), [](wchar_t c) {
+            return wchar_t(std::towlower(c));
+        });
+        return suffix == L"." + ext || (ext == L"tif" && suffix == L".tiff") ||
+               (ext == L"jpg" && suffix == L".jpeg");
+    }
+    vector<Path> picker(bool exporting = false, wstring ext = L"", wstring stem = L"",
+                        bool many = false, const wchar_t *caption = nullptr) {
+        auto files = pickFiles(exporting, ext, stem, many, caption);
+        if (files.empty())
+            return {};
+        auto &first = files.front();
         if (exporting) {
-            auto suffix = first.extension().wstring();
-            if (_wcsicmp(suffix.c_str(), (L"." + ext).c_str()) &&
-                !(ext == L"tif" && !_wcsicmp(suffix.c_str(), L".tiff")) &&
-                !(ext == L"jpg" && !_wcsicmp(suffix.c_str(), L".jpeg"))) {
+            if (!suffixMatches(first, ext)) {
                 say(L"扩展名与所选格式不符");
                 return {};
             }
@@ -2033,12 +2156,6 @@ struct View {
                 return {};
             }
         }
-        auto q = path.data() + wcslen(path.data()) + 1;
-        if (!many || !*q)
-            return {first};
-        vector<Path> files;
-        for (; *q; q += wcslen(q) + 1)
-            files.push_back(first / q);
         return files;
     }
     void closeDialog() {
@@ -2062,8 +2179,12 @@ struct View {
                 throw Cancelled();
             answer = 0;
         }
+#ifdef _WIN32
         if (!PostMessageW(win, askChoice, 0, LPARAM(&q)))
             throw Cancelled();
+#else
+        dispatch_async(dispatch_get_main_queue(), ^{ showQuestion(q); });
+#endif
         std::unique_lock<std::mutex> lock(mutex);
         wake.wait(lock, [&] { return answer || closing; });
         if (answer < 0 || closing)
@@ -2084,7 +2205,7 @@ struct View {
         closeDialog();
         busy = true;
         message = progress;
-        KillTimer(win, 7);
+        timer(7);
         redraw();
         worker = std::thread([this, work = std::move(work)] {
             auto result = std::make_unique<Result>();
@@ -2095,8 +2216,26 @@ struct View {
             } catch (const std::exception &e) {
                 result->error = errorText(e);
             }
+#ifdef _WIN32
             if (PostMessageW(win, complete, 0, LPARAM(result.get())))
                 result.release();
+#else
+            auto ptr = result.release();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                try {
+                    receive(ptr);
+                    if (!closing && !shot.empty() && loaded() && !busy)
+                        captureImage();
+                } catch (const std::exception &e) {
+                    if (shot.empty())
+                        say(errorText(e));
+                    else {
+                        quitCode = 4;
+                        CFRunLoopStop(CFRunLoopGetMain());
+                    }
+                }
+            });
+#endif
         });
     }
     void receive(Result *ptr) {
@@ -2104,12 +2243,24 @@ struct View {
         std::unique_ptr<Result> job(ptr);
         busy = false;
         if (closing) {
+#ifdef _WIN32
             DestroyWindow(win);
+#else
+            if (shot.empty())
+                [NSApp replyToApplicationShouldTerminate:YES];
+            else
+                CFRunLoopStop(CFRunLoopGetMain());
+#endif
             return;
         }
         if (job->cancel || !job->error.empty()) {
             if (!shot.empty()) {
+#ifdef _WIN32
                 PostQuitMessage(3);
+#else
+                quitCode = 3;
+                CFRunLoopStop(CFRunLoopGetMain());
+#endif
                 return;
             }
             say(job->cancel ? L"已取消，保留原有工作区" : job->error);
@@ -2181,7 +2332,7 @@ struct View {
     void import(vector<Path> files, bool append = false) {
         if (files.empty() || busy)
             return;
-        if (files.size() == 1 && !_wcsicmp(files[0].extension().c_str(), L".json")) {
+        if (files.size() == 1 && suffixMatches(files[0], L"json")) {
             restoreFile(files[0]);
             return;
         }
@@ -2659,9 +2810,13 @@ struct View {
             return;
         hits.clear();
         {
+#ifdef _WIN32
             Gdiplus::Graphics g(dc);
             Gdiplus::SolidBrush scrim(paintColor(black, 104));
             g.FillRectangle(&scrim, 0, 0, physical(w), physical(h));
+#else
+            dimBackground(dc, w, h);
+#endif
         }
         int ww = 444, hh = 326;
         wstring caption, action = L"应用";
@@ -2996,8 +3151,7 @@ struct View {
                         return;
                     draft.reference =
                         loadFrame(files[0], data, [this](int k) {
-                            return k == 2 && MessageBoxW(win, L"疑似血月，是否继续加载参考图？", title,
-                                                         MB_YESNO | MB_DEFBUTTON2) == IDYES;
+                            return k == 2 && ask(L"疑似血月，是否继续加载参考图？");
                         }).image;
                     draft.referenceCapture = draft.reference->capture;
                     draft.refEncoding = 0;
@@ -3121,7 +3275,7 @@ struct View {
                     std::filesystem::create_directories(dir);
                     Path name = dir / (customName + L".json");
                     if (std::filesystem::exists(name) &&
-                        MessageBoxW(win, L"覆盖同名配色？", title, MB_YESNO) != IDYES)
+                        !ask(L"覆盖同名配色？", false))
                         return;
                     save(name, preset(c(), f().post), true);
                     redraw();
@@ -3136,7 +3290,7 @@ struct View {
                     box(l, yy, sw - 48, 34), file.stem().wstring(), [this, file] { loadLook(file); },
                     4);
                 tool(box(r - 35, yy, 33, 34), Close, L"删除配色", [this, file] {
-                    if (MessageBoxW(win, L"删除这份配色？", title, MB_YESNO | MB_DEFBUTTON2) == IDYES)
+                    if (ask(L"删除这份配色？"))
                         std::filesystem::remove(file);
                     redraw();
                 });
@@ -3152,10 +3306,7 @@ struct View {
                 L"参考数据来自 NASA / GSFC / LROC。增强后的颜色用于观察相对差异，不代表绝对矿物含量。");
             button(
                 box(l, b, 114, 31), L"项目主页",
-                [this] {
-                    ShellExecuteW(win, L"open", L"https://github.com/10deg/MoonPalette", nullptr,
-                                  nullptr, SW_SHOWNORMAL);
-                },
+                [this] { homePage(); },
                 3, External);
             button(box(l + 122, b, 152, 31), L"导出说明与许可…", [this] {
                 auto files = picker(true, L"txt", L"MoonPalette_说明与许可");
@@ -3413,6 +3564,36 @@ struct View {
         };
     }
     void paint() {
+        // Drive the actual hit targets for the offline preview regression.
+        if (capturing && !shot.empty() && !busy && loaded() && scenario.rfind(L"toggle-", 0) == 0) {
+            auto click = [&](int offset) {
+                paintWorkspace();
+                down(left - offset, viewBottom - 27);
+                up();
+            };
+            magnify(1.4f, 160, 250);
+            float scale = zoom, x = panX, y = panY;
+            click(61);
+            if (viewMode != 1 || zoom != scale || panX != x || panY != y)
+                throw std::runtime_error("original preview");
+            if (scenario == L"toggle-compare") {
+                for (int expected : {2, 3, 4, 1}) {
+                    click(29);
+                    if (viewMode != expected)
+                        throw std::runtime_error("comparison");
+                }
+            } else if (scenario != L"toggle-original") {
+                click(61);
+                if (viewMode || zoom != scale || panX != x || panY != y)
+                    throw std::runtime_error("processed preview");
+                if (scenario == L"toggle-space")
+                    key(VK_SPACE, false, false);
+            }
+            fit();
+        }
+        paintWorkspace();
+    }
+    void paintWorkspace() {
         hits.clear();
         curveBounds = {};
         int target = std::clamp(sideWidth                               ? sideWidth
@@ -3477,6 +3658,7 @@ struct View {
     }
     bool hover = false;
 
+#ifdef _WIN32
     void draw(HDC screen) {
         BITMAPINFO b{};
         b.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -3517,11 +3699,23 @@ struct View {
         DeleteDC(buffer);
     }
 
+#endif
     bool capturing = true;
     int quitCode = 0;
     void down(int x, int y, bool twice = false) {
         if (closing || (busy && page != Page::Confirm))
             return;
+        if (twice && !busy && page == Page::None && loaded()) {
+            if (std::abs(x - left) < 5) {
+                sideWidth = 324;
+                redraw();
+                return;
+            }
+            if (curve && inside(curveBounds, x, y)) {
+                deletePoint();
+                return;
+            }
+        }
         mx = x;
         my = y;
         hover = false;
@@ -3541,8 +3735,10 @@ struct View {
                 // The first WM_LBUTTONDOWN has already created the undo point.
                 Action cb = twice && it->reset ? it->reset : it->action;
                 cb();
+#ifdef _WIN32
                 if (drag || release)
                     SetCapture(win);
+#endif
                 redraw();
                 return;
             }
@@ -3575,7 +3771,9 @@ struct View {
                 }
             }
         };
+#ifdef _WIN32
         SetCapture(win);
+#endif
     }
     void wheelInput(int x, int y, int d) {
         if (busy || drag || !menuItems.empty())
@@ -3611,7 +3809,7 @@ struct View {
     }
     RECT histBounds{};
     float histScale = 1, histLow = 0;
-    void key(WPARAM k) {
+    void key(int k, bool command, bool shift) {
         if (drag)
             return;
         if (!menuItems.empty()) {
@@ -3641,9 +3839,9 @@ struct View {
         }
         if (busy)
             return;
-        if (GetKeyState(VK_CONTROL) & 0x8000) {
+        if (command) {
             if (k == 'O')
-                choose(GetKeyState(VK_SHIFT) & 0x8000);
+                choose(shift);
             if (!loaded())
                 return;
             if (k == 'I')
@@ -3651,7 +3849,7 @@ struct View {
             if (k == 'S')
                 dialog(Page::Export);
             if (k == 'Z')
-                history(!(GetKeyState(VK_SHIFT) & 0x8000));
+                history(!shift);
             if (k == 'Y')
                 history(false);
             if (k == '0')
@@ -3678,7 +3876,7 @@ struct View {
         if (curve > 0 && point >= 0 && point < int(c().grade.curves[curve - 1].size()) &&
             k >= VK_LEFT && k <= VK_DOWN) {
             auto &line = c().grade.curves[curve - 1];
-            int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+            int step = shift ? 10 : 1;
             remember();
             if (k == VK_UP || k == VK_DOWN)
                 line[point][1] = std::clamp(line[point][1] + (k == VK_UP ? step : -step), 0.f, 255.f);
@@ -3700,6 +3898,72 @@ struct View {
             magnify(1 / 1.2f);
         redraw();
     }
+    void initialize(const Path &home, const Path &capture, const wstring &mode) {
+        data = home;
+        shot = capture;
+        scenario = mode;
+        symbols = cv::imdecode(read(home / L"symbols.png", 500000), cv::IMREAD_UNCHANGED);
+        // Both drawing backends expect premultiplied alpha at the rounded corners.
+        cv::cvtColor(cv::imdecode(read(home / L"logo.png", 4000000), cv::IMREAD_UNCHANGED), logo,
+                     cv::COLOR_RGBA2mRGBA);
+        if (symbols.type() != CV_8UC4 || symbols.cols != 32)
+            throw std::runtime_error("icons");
+    }
+    void showQuestion(const Query &query) {
+        if (closing)
+            return;
+        question = query.code;
+        opening = query.path;
+        if (!shot.empty() && scenario == L"discs" && question > 10) {
+            respond(1);
+            return;
+        }
+        page = Page::Confirm;
+        try {
+            auto img = cv::imdecode(read(opening, 256u << 20), cv::IMREAD_COLOR);
+            if (!img.empty()) {
+                cv::Mat preview;
+                cv::cvtColor(thumbnail(img, 400), preview, cv::COLOR_BGR2BGRA);
+                samples.push_back(preview);
+            }
+        } catch (const std::exception &) {
+        }
+        if (!shot.empty()) {
+#ifdef _WIN32
+            PostMessageW(win, WM_APP + 4, 0, 0);
+#else
+            captureImage();
+#endif
+        }
+        redraw();
+    }
+    void rightClick(int x, int y) {
+        if (page == Page::None && loaded() && !busy && x < left)
+            menu(box(x, y, 1, 1),
+                 {L"处理结果", L"原图", L"滑动对比", L"左右并排", L"上下并排"}, viewMode,
+                 [this](int i) { selectView(i); });
+    }
+    void up() {
+        drag = {};
+        auto done = std::move(release);
+        release = {};
+#ifdef _WIN32
+        if (GetCapture() == win)
+            ReleaseCapture();
+#endif
+        if (done)
+            done();
+        if (dirty)
+            refresh();
+    }
+    void cancelWorker() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            closing = true;
+        }
+        wake.notify_all();
+    }
+#ifdef _WIN32
     LRESULT event(UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
         case WM_DPICHANGED: {
@@ -3767,7 +4031,7 @@ struct View {
             return 0;
         }
         case WM_KEYDOWN:
-            key(wp);
+            key(int(wp), GetKeyState(VK_CONTROL) & 0x8000, GetKeyState(VK_SHIFT) & 0x8000);
             return 0;
         case WM_KEYUP:
         case WM_KILLFOCUS:
@@ -3777,26 +4041,9 @@ struct View {
             }
             return 0;
         case WM_RBUTTONDOWN:
-            if (page == Page::None && loaded() && !busy && logical(GET_X_LPARAM(lp)) < left)
-                menu(box(logical(GET_X_LPARAM(lp)), logical(GET_Y_LPARAM(lp)), 1, 1),
-                     {L"处理结果", L"原图", L"滑动对比", L"左右并排", L"上下并排"}, viewMode,
-                     [this](int i) {
-                         viewMode = i;
-                         fit();
-                     });
+            rightClick(logical(GET_X_LPARAM(lp)), logical(GET_Y_LPARAM(lp)));
             return 0;
         case WM_LBUTTONDBLCLK:
-            if (!busy && page == Page::None && loaded() &&
-                std::abs(logical(GET_X_LPARAM(lp)) - left) < 5) {
-                sideWidth = 324;
-                redraw();
-                return 0;
-            }
-            if (!busy && page == Page::None && loaded() && curve &&
-                inside(curveBounds, logical(GET_X_LPARAM(lp)), logical(GET_Y_LPARAM(lp)))) {
-                deletePoint();
-                return 0;
-            }
             down(logical(GET_X_LPARAM(lp)), logical(GET_Y_LPARAM(lp)), true);
             return 0;
         case WM_LBUTTONDOWN:
@@ -3804,15 +4051,7 @@ struct View {
             return 0;
         case WM_LBUTTONUP:
         case WM_CAPTURECHANGED: {
-            drag = {};
-            auto done = std::move(release);
-            release = {};
-            if (GetCapture() == win)
-                ReleaseCapture();
-            if (done)
-                done();
-            if (dirty)
-                refresh();
+            up();
             return 0;
         }
         case WM_MOUSEWHEEL: {
@@ -3848,39 +4087,12 @@ struct View {
             redraw();
             return 0;
         case WM_TIMER:
-            KillTimer(win, wp);
-            if (wp == 1 && dirty)
-                refresh();
-            if (wp == 7) {
-                message.clear();
-                redraw();
-            }
+            timer(int(wp));
+            tick(int(wp));
             return 0;
-        case askChoice: {
-            if (closing)
-                return 0;
-            auto query = reinterpret_cast<Query *>(lp);
-            question = query->code;
-            opening = query->path;
-            if (!shot.empty() && scenario == L"discs" && question > 10) {
-                respond(1);
-                return 0;
-            }
-            page = Page::Confirm;
-            try {
-                auto img = cv::imdecode(read(opening, 256u << 20), cv::IMREAD_COLOR);
-                if (!img.empty()) {
-                    cv::Mat preview;
-                    cv::cvtColor(thumbnail(img, 400), preview, cv::COLOR_BGR2BGRA);
-                    samples.push_back(preview);
-                }
-            } catch (const std::exception &) {
-            }
-            if (!shot.empty())
-                PostMessageW(win, WM_APP + 4, 0, 0);
-            redraw();
+        case askChoice:
+            showQuestion(*reinterpret_cast<Query *>(lp));
             return 0;
-        }
         case complete:
             receive(reinterpret_cast<Result *>(lp));
             if (!closing && !shot.empty() && loaded())
@@ -3897,11 +4109,7 @@ struct View {
         case WM_CLOSE: {
             preferences(true);
             if (busy) {
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    closing = true;
-                }
-                wake.notify_all();
+                cancelWorker();
                 ShowWindow(win, SW_HIDE);
             } else
                 DestroyWindow(win);
@@ -3934,7 +4142,8 @@ LRESULT CALLBACK handler(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 }
-int window(HINSTANCE instance, Path home, Path file, Path capture, wstring scenario) {
+int window(Path home, Path file, Path capture, wstring scenario) {
+    HINSTANCE instance = GetModuleHandleW(nullptr);
     Drawing drawing;
     WNDCLASSW wc{};
     wc.hInstance = instance;
@@ -3946,15 +4155,7 @@ int window(HINSTANCE instance, Path home, Path file, Path capture, wstring scena
     if (!RegisterClassW(&wc))
         return 1;
     View view;
-    view.data = home;
-    view.shot = capture;
-    view.scenario = scenario;
-    view.symbols = cv::imdecode(read(home / L"symbols.png", 500000), cv::IMREAD_UNCHANGED);
-    // AlphaBlend expects premultiplied color channels, including at the rounded corners.
-    cv::cvtColor(cv::imdecode(read(home / L"logo.png", 4000000), cv::IMREAD_UNCHANGED), view.logo,
-                 cv::COLOR_RGBA2mRGBA);
-    if (view.symbols.type() != CV_8UC4 || view.symbols.cols != 32)
-        throw std::runtime_error("icons");
+    view.initialize(home, capture, scenario);
     wchar_t storage[MAX_PATH]{};
     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, storage)))
         view.storage = Path(storage) / L"MoonPaletteNative";
@@ -4015,3 +4216,8 @@ int window(HINSTANCE instance, Path home, Path file, Path capture, wstring scena
     return int(msg.wParam);
 }
 } // namespace mp
+#else
+};
+} // namespace mp
+#include "macos/app.hpp"
+#endif

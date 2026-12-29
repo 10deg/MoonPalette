@@ -43,4 +43,4 @@ Get-FileHash -Algorithm SHA256 .\MoonPalette-1.2.0-Windows-x64.exe
 
 本版在 macOS 的 Wine 11.6 环境中运行了 Windows EXE。测试覆盖内置示例、5 月和 11 月原片、Seestar、黑白素材、三月盘独立调整、报告恢复、8/16 位导出、25 种联合校色方案及 29 组模拟场景。模拟检查通过 100%、125%、150% 和 200% 四档缩放。实际屏幕的颜色表现、系统文件对话框及多显示器切换仍需 Windows 实机验证。
 
-Windows C++ 版使用 Win32 和静态链接的图像处理库。构建主机为 macOS。请按[构建与测试说明](../native/BUILD.md)准备工具链，运行 `bash native/build.sh`。发布文件位于 `dist/MoonPalette-1.2.0-Windows-x64.exe`。Python 桌面和网页版本可从[源码运行](../README.md#从源码运行)。
+Windows C++ 版使用 Win32 和静态链接的图像处理库。构建主机为 macOS。请按[构建与测试说明](../native/BUILD.md)准备工具链，运行 `bash native/build.sh`。构建产物位于 `dist`，文件名包含源码版本号。Python 桌面和网页版本可从[源码运行](../README.md#从源码运行)。

@@ -1,4 +1,4 @@
-"""Build the standalone Windows application. Python and NumPy run only on the build host."""
+"""Build the native desktop resources and Windows application. Python and NumPy run only on the build host."""
 
 import hashlib
 import runpy
@@ -15,9 +15,17 @@ build = Path("build/native")
 out = build / "MoonPalette-Native"
 src = build / "src/opencv"
 mode, layout = sys.argv[1:]
-if layout not in ("", "--loose", "--local") or mode not in ("--prepare", "--pack"):
-    raise SystemExit("usage: bash native/build.sh [--loose]")
+if (
+    layout not in ("", "--loose", "--local", "--macos")
+    or mode not in ("--prepare", "--pack")
+    or (layout in ("--macos", "--local") and mode != "--prepare")
+):
+    raise SystemExit("use native/build.sh, native/build-macos.sh or native/build-local.sh")
 loose = layout == "--loose"
+macos = layout == "--macos"
+if macos:
+    out = Path("build/macos/assets")
+    (out / "data").mkdir(exist_ok=True, parents=True)
 version = runpy.run_path("moonpalette/__init__.py")["__version__"]
 name = f"MoonPalette-{version}-Windows-x64.exe"
 header = build / "mp_version.hpp"
@@ -74,7 +82,8 @@ shutil.copyfile("native/data/WAC.txt", notices / "WAC.txt")
 )
 shutil.copyfile("LICENSE", notices / "MoonPalette.txt")
 shutil.copyfile(src / "LICENSE", notices / "OpenCV.txt")
-shutil.copyfile(build / "llvm/LICENSE.TXT", notices / "LLVM-MinGW.txt")
+if not macos:
+    shutil.copyfile(build / "llvm/LICENSE.TXT", notices / "LLVM-MinGW.txt")
 for item in (
     "libtiff/LICENSE.md",
     "libpng/LICENSE",
@@ -106,7 +115,7 @@ files.extend(
     for name in [
         "MoonPalette.txt",
         "OpenCV.txt",
-        "LLVM-MinGW.txt",
+        *([] if macos else ["LLVM-MinGW.txt"]),
         "libtiff-LICENSE.md.txt",
         "libpng-LICENSE.txt",
         "libjpeg-turbo-LICENSE.md.txt",
@@ -124,6 +133,9 @@ notice.write_bytes(text.replace("\n", "\r\n").encode("utf-8-sig"))
 files.append(notice)
 if mode == "--prepare":
     assets = [p for p in files if p.parent == out / "data"]
+    if macos:
+        (out / "resources.txt").write_text("".join(f"{p.name}\n" for p in assets))
+        sys.exit()
     # Derive both the loader table and the PE resource IDs from the same allowlist.
     names = "".join(f'L"{p.name}",\n' for p in assets)
     inc = build / "resources.inc"

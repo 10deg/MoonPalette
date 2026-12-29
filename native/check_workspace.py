@@ -1,7 +1,7 @@
-"""Exercise the standalone Windows EXE with the desktop reader and independent image decoders.
+"""Exercise the standalone Mac or Windows app with the desktop reader and independent image decoders.
 
 From the repository root run python -m native.check_workspace <new-directory> --prepare,
-then run the Windows diagnostics described in BUILD.md, and rerun without --prepare.
+then run the desktop diagnostics described in BUILD.md, and rerun without --prepare.
 """
 
 import argparse
@@ -17,9 +17,10 @@ import numpy as np
 import tifffile
 
 from moonpalette import reports
+from moonpalette.analysis import luminance
 from moonpalette.core import Processor, Settings
 from moonpalette.desktop.document import ALGORITHMS
-from moonpalette.files import load
+from moonpalette.files import linear, load
 from moonpalette.grading import Grade
 from native.check_exports import check
 
@@ -51,6 +52,50 @@ def prepare(root):
 
 def mask_bytes(doc):
     return zlib.decompress(base64.b64decode(doc["restoration"]["mask"]["data"], validate=True))
+
+
+def check_seestar(folder, path, footer_rows):
+    """Check --appearance on the two original 1080 × 1920 Seestar frames."""
+    image = load(Path(path))
+    doc = json.loads((folder / "report.json").read_text())
+    record = reports.read(doc, [image]).records[0]
+    assert record.cfg.encoding == "auto" and record.cfg.stretch and record.cfg.moon_only
+    assert doc["input_profile"] == {"detected": "srgb", "applied": "srgb"}
+    assert doc["footer_rows"] == footer_rows
+    alpha = record.mask.moon.alpha
+    h, w = alpha.shape
+
+    def preview(rgb):
+        return cv2.resize(linear(rgb, "srgb"), (w, h), interpolation=cv2.INTER_AREA)
+
+    # Select the shadow from the original alone. A broken mask excludes the
+    # entire band just below the 3.5% registration threshold.
+    raw = image.raw
+    rgb = preview(raw)
+    sky = np.median(rgb[:80], axis=(0, 1))
+    before = luminance(np.maximum(rgb - sky, 0))
+    end = (len(raw) - doc["footer_rows"]) * h // len(raw)
+    peak = np.percentile(before[:end], 99.8)
+    y, x = np.ogrid[:h, :w]
+    region = (y > 545) & (y < 805) & (x > 455) & (x < 565)
+    shadow = region & (before > 0.016 * peak) & (before < 0.035 * peak)
+    assert shadow.sum() > 3000 and np.mean(alpha[shadow] > 0.9) > 0.95
+    assert not alpha[:400].any() and not alpha[end:].any()
+
+    def read_png(name):
+        return cv2.imread(str(folder / (name + ".png")), -1)[:, :, 2::-1]
+
+    screen, output = read_png("preview"), read_png("output")
+    assert screen.shape == rgb.shape and screen.dtype == np.uint8
+    assert output.shape == raw.shape and output.dtype == np.uint16
+    for name, pixels in (("preview", screen), ("output", output)):
+        after = luminance(preview(pixels))
+        gain = after[shadow] / before[shadow]
+        assert np.percentile(gain, 10) > 4
+        print(path, name, "shadow samples", shadow.sum(), "median gain", round(np.median(gain), 2))
+    outside = cv2.resize(alpha, (raw.shape[1], raw.shape[0])) == 0
+    original = raw.astype("uint16") * 257 if raw.dtype == np.uint8 else raw
+    assert np.array_equal(output[outside], original[outside])
 
 
 def confirm(root, name, path):
@@ -117,6 +162,22 @@ def confirm(root, name, path):
     print(name, "mask roundtrip, original pixels, alpha, JPG, settings OK")
 
 
+def check_toggle(root):
+    """Use --capture @demo for all five images. Compare only the photo area."""
+
+    def photo(mode):
+        image = cv2.imread(str(root / (mode + ".png")))
+        assert image is not None and image.shape == (940, 1536, 3)
+        return image[240:740, 160:700]
+
+    before, after = photo("toggle-original"), photo("effect")
+    assert cv2.absdiff(before, after).mean() > 5
+    assert np.array_equal(before, photo("toggle-space"))
+    assert np.array_equal(before, photo("toggle-compare"))
+    assert np.array_equal(after, photo("toggle-effect"))
+    print("Preview toggle, space and comparison cycle OK")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -137,6 +198,8 @@ def main():
     for cfg in (a, b):
         assert abs(cfg.lat - expected.lat) < 1e-5 and abs(cfg.lon - expected.lon) < 1e-5
     print("Seestar time and coordinates match source metadata")
+    check_seestar(root / "jpeg", SET[2], footer_rows=182)
+    check_seestar(root / "siril", SET[3], footer_rows=0)
     with (root / "methods.csv").open() as f:
         rows = list(csv.DictReader(f))
     assert [row["method"] for row in rows] == list(ALGORITHMS)
@@ -155,6 +218,8 @@ def main():
             print(label, im.shape[:2], "neutral text edges OK")
         for label, size in (("small", (480, 720)), ("narrow", (754, 960))):
             assert cv2.imread(str(root / (label + ".png"))).shape[:2] == size
+    if (root / "toggle-original.png").exists():
+        check_toggle(root)
     if (root / "stress").exists():
         failed = {"empty", "lamp", "stars", "planet", "no_moon", "imitation", "blood"}
         cases = {

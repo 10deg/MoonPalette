@@ -8,6 +8,8 @@ MoonPalette 是一款离线月面校色与后期处理工具，可一键校准�
 
 本版未签名。已在 macOS 的 Wine 11.6 环境中验证，Windows 实机上的显示和文件对话框仍待验证。[Windows 版本说明](docs/windows.md)
 
+**新版源码 1.2.1** 支持 [macOS 13 及以上通用版](docs/macos.md)和 Windows x64。两端共用工作区与校色引擎，修复了 Seestar 暗月面蒙版和右下角原图切换。上方下载链接仍指向已发布的 1.2.0。
+
 ![MoonPalette 1.2.0 桌面工作区，使用 2026 年 11 月 24 日实拍月面](docs/images/desktop.png)
 
 [使用指南](docs/guide.md) · [彩月的颜色是怎么校准的？](docs/color-moon.md) · [配准与校色原理](native/CALIBRATION.md)
@@ -25,7 +27,7 @@ MoonPalette 是一款离线月面校色与后期处理工具，可一键校准�
 1. 点击「试用示例文件」，或拖入 TIFF、PNG、JPEG 照片。精细处理建议使用 16 位 TIFF。
 2. 选择「自动校色」。如果想保留已有配色，可切换到「仅后期」。需要保护地景和天空时，开启「仅处理月亮」。
 3. 在「配色方案」中对比配色、反相、通道顺序和混色。按住空格查看原图，放大检查亮坑、月缘和暗部。
-4. 按 Ctrl+S 导出。需要日后继续调整时，在导出窗口另存「处理报告」，并保留原片和参考图。
+4. 按 Ctrl+S（Mac 用 ⌘S）导出。需要日后继续调整时，在导出窗口另存「处理报告」，并保留原片和参考图。
 
 [配色方案](docs/images/gallery.png) · [月缘修复对比](docs/images/edge.png) · [自动定向](docs/images/orientation.png) · [窄窗口](docs/images/narrow.png) · [导出选项](docs/images/export.png)
 
@@ -41,9 +43,9 @@ MoonPalette 是一款离线月面校色与后期处理工具，可一键校准�
 
 ## 从源码运行
 
-Windows 发布版使用 C++17 和 Win32。[构建与测试说明](native/BUILD.md) 包含工具链准备、单文件编译和离线验证步骤。
+Windows 和 macOS 桌面版使用 C++17，分别通过 Win32 和 AppKit 接入系统。[构建与测试说明](native/BUILD.md) 包含双平台编译、离线验证和按版本保存源码分支的步骤。
 
-仓库保留 Python 桌面、网页和批处理入口。它们与 Windows C++ 版在校色、蒙版和界面上有差异。使用 Python 3.9 或更高版本，在项目根目录运行 `python -m venv .venv`，然后在 macOS 或 Linux 执行 `source .venv/bin/activate`，在 Windows PowerShell 执行 `.\.venv\Scripts\Activate.ps1`。
+仓库保留 Python 桌面、网页和批处理入口。它们与 C++ 桌面版在校色、蒙版和界面上有差异。使用 Python 3.9 或更高版本，在项目根目录运行 `python -m venv .venv`，然后在 macOS 或 Linux 执行 `source .venv/bin/activate`，在 Windows PowerShell 执行 `.\.venv\Scripts\Activate.ps1`。
 
 ```sh
 python -m pip install -e ".[desktop]"

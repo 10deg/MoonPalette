@@ -2,14 +2,12 @@
 
 import argparse
 import hashlib
-import runpy
 import struct
 import subprocess
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-VERSION = runpy.run_path(str(ROOT / "moonpalette/__init__.py"))["__version__"]
-FILENAME = f"MoonPalette-{VERSION}-Windows-x64.exe"
+from tools.native_release import ROOT
+from tools.native_release import VERSION as VERSION
+from tools.native_release import WINDOWS as FILENAME
 
 
 def verify(exe):
@@ -28,7 +26,9 @@ def verify(exe):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="Verify the current EXE without building")
+    parser.add_argument(
+        "--check", action="store_true", help="Verify the current EXE without building"
+    )
     args = parser.parse_args()
     if not args.check:
         subprocess.run(["bash", "native/build.sh"], cwd=ROOT, check=True)

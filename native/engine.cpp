@@ -707,6 +707,40 @@ static Mat observedLimb(const Mat &body, Point2f center, float radius, const Mat
     return bounds & nearby;
 }
 
+// Use the bright component for registration, then follow connected signal into
+// the terminator for rendering. A gibbous moon can itself fit a good ellipse.
+static Mat connectedShadows(const Mat &lum, const Mat &body, const Mat &occupied, const Mat &limb,
+                            float radius, float peak, float noise) {
+    const int area = countNonZero(body);
+    if (area >= .86 * CV_PI * radius * radius)
+        return {};
+    const Rect box = boundingRect(body);
+    Point seed;
+    minMaxLoc(lum, nullptr, nullptr, nullptr, &seed, body);
+    // As in analysis.render_mask, reject halos before clipping to the pose.
+    // Flood actual signal so black seams and detached lights stay separate.
+    for (float fraction : {.003f, .012f, .022f}) {
+        float cutoff = std::max(fraction * peak, 5 * noise);
+        if (cutoff >= .035f * peak)
+            break;
+        Mat candidate = (lum > cutoff) & (occupied == 0);
+        Rect bounds;
+        int size = floodFill(candidate, seed, 128, &bounds, {}, {}, 8);
+        if (size > 1.18 * area ||
+            std::max(bounds.width, bounds.height) > 1.05 * std::max(box.width, box.height))
+            continue;
+        // Require a band of faint terrain beyond the already measured limb.
+        Mat connected = candidate == 128;
+        Mat added = connected & (body == 0);
+        if (!limb.empty())
+            added.setTo(0, limb);
+        if (countNonZero(added) < .02 * area)
+            break;
+        return connected;
+    }
+    return {};
+}
+
 static Image identify(Image im, const Path &reference, Confirm confirm);
 
 Image open(const Path &file, const Path &reference, bool linear, Confirm confirm, int encoding) {
@@ -856,9 +890,12 @@ static Image identify(Image im, const Path &reference, Confirm confirm) {
                             countNonZero(lum.col(0) > .035 * m.peak) +
                             countNonZero(lum.col(w - 1) > .035 * m.peak) >
                         .12 * (end + w);
-        Mat observed;
-        if (!luminous && !m.partial && !im.eclipse)
+        Mat observed, shadows;
+        if (!luminous && !m.partial && !im.eclipse) {
             observed = observedLimb(body, center, radius, kernel);
+            if (!dim)
+                shadows = connectedShadows(lum, body, occupied, observed, radius, m.peak, noise);
+        }
         const float floor = std::max(.006f * m.peak, 5 * noise);
         for (int y = 0; y < end; y++)
             for (int x = 0; x < w; x++) {
@@ -876,7 +913,8 @@ static Image identify(Image im, const Path &reference, Confirm confirm) {
                     continue;
                 if (luminous && value < .18 * m.peak && detail.at<float>(y, x) < .002 * m.peak)
                     continue;
-                if (value > .004f * m.peak && (dim ? smooth.at<float>(y, x) : value) > threshold)
+                if ((!shadows.empty() && shadows.at<uchar>(y, x)) ||
+                    (value > .004f * m.peak && (dim ? smooth.at<float>(y, x) : value) > threshold))
                     region.at<uchar>(y, x) = 255;
             }
         if (countNonZero(region) < 128)

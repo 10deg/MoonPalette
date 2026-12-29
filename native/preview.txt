@@ -1,11 +1,13 @@
-MoonPalette 1.2.0 彩月调色盘  ·  Windows x64
+MoonPalette 1.2.1 彩月调色盘  ·  Windows x64 / macOS 通用版
 
-双击 MoonPalette-1.2.0-Windows-x64.exe 即可启动。示例、校准数据和许可均已内置，可在「关于」中导出说明与许可。运行时只需 Windows 系统组件。
+Windows 双击 MoonPalette-1.2.1-Windows-x64.exe。macOS 13 或更新系统解压 MoonPalette-1.2.1-macOS-universal.zip，打开 MoonPalette.app。
+示例、校准数据和许可均已内置，可在「关于」中导出说明与许可。两端运行时只需系统组件。下文的 Ctrl 在 Mac 上使用 ⌘，重做也可用 ⇧⌘Z。
 程序不联网处理照片。点击左上角图标会通过系统浏览器打开项目主页。
 
 导入与调整
 拖入 TIFF、PNG 或 JPG，或从左上角菜单试用示例文件。Ctrl+O 更换照片，Ctrl+Shift+O 追加。
 照片栏可移除、切换照片或指定参考图。校色设置可指定输入曲线、空间校正和参考图。
+带 sRGB 标记的 Seestar 照片可保留「自动识别」。要重新计算晨昏线附近的蒙版，请直接打开原片，导入旧处理报告会恢复原有蒙版。
 「校色设置」默认采用 WAC2 多光谱相对校色，也可选择 CGI 月面彩色底图相对校色。后者使用 NASA CGI Moon Kit 彩色底图在对应地貌取样。基准切换应用于整个工作区。
 处理报告会保存基准，未注明基准及 WAC2 标记的旧报告按 CGI 恢复。
 细月牙通过月缘形状和弧内地貌交叉核对。颜色证据不足时采用保守校正，可在处理信息中查看。
@@ -20,9 +22,9 @@ MoonPalette 1.2.0 彩月调色盘  ·  Windows x64
 WAC2 默认使用「经典彩月」，在校色后调整冷暖色相。选择「配色方案」中的「标准色」可关闭这一步。
 CGI 和仅后期默认使用标准色。手动选择的配色、已保存的预设和旧报告保留各自的配色。
 在「配色方案」中组合基础配色、反相、通道顺序和混色，点「应用到照片」提交。
-新建配色和布局保存在当前用户的 LocalAppData/MoonPaletteNative 中。预设可存为 JSON。
+新建配色和布局保存在当前用户的 LocalAppData/MoonPaletteNative 或 ~/Library/Application Support/MoonPalette 中。预设可存为 JSON。
 拖动工作区分隔线调整宽度，双击复位。滚轮在画布缩放，在直方图上缩放色阶。
-按住空格查看原图。右键展开对比菜单。F11 切换专注模式，Ctrl+Z 撤销，Ctrl+Y 重做。
+画布右下角的照片按钮在原图和效果间切换，保留缩放与位置。按住空格临时查看原图。右键展开对比菜单。F 或 F11 切换专注模式，Ctrl+Z 撤销，Ctrl+Y 重做。
 月缘对比可按上、右、下、左和两极查看局部，放大后拖动任一画面可同步查看。
 
 多月盘与导出
@@ -39,7 +41,7 @@ Ctrl+S 打开导出。先选择图片类型，再选择图像格式和位深。�
 研究方案与原版共用名称和参数标识，结果不可作为原版算法的数值复现。
 仅识别部分输入 ICC 配置。单张图片上限 1 亿像素，ZIP 在内存中生成，限制为 2 GiB 以下。
 颜色用于比较相对差异，不能用于测定绝对矿物含量。月食和月面识别为启发式判断。
-此包未经数字签名。在 Wine 兼容环境下测试，尚未在 Windows 实机验证。
+Windows 包未经数字签名，已在 Wine 兼容环境下测试。Mac 包采用本地签名，未经 Apple 公证。
 
 数据来源包括 NASA SVS CGI Moon Kit、USGS Clementine UVVIS 和项目的 JPL/NAIF SPICE 离线表。
 感谢 Ernie Wright、NASA/GSFC、LRO、LROC 和 LOLA 团队。

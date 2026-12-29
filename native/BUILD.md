@@ -1,9 +1,10 @@
-# MoonPalette · Windows x64
+# MoonPalette · Windows x64 与 macOS 通用版
 
-这是独立的 C++17 工作区。界面使用 Win32、GDI 和 GDI+，图像引擎静态链接 OpenCV、libtiff、libjpeg 和 libpng，JSON 由 nlohmann/json 处理。运行时只依赖 Windows 系统组件。原桌面程序和网页入口仍可单独运行。用户操作见 [使用说明](preview.txt)。
+这是独立的 C++17 工作区。Windows 使用 Win32、GDI 和 GDI+。macOS 通过 Objective-C++ 接入 AppKit 和 Core Graphics。两端使用同一份编辑与处理代码，图像引擎静态链接 OpenCV、libtiff、libjpeg 和 libpng，JSON 由 nlohmann/json 处理。运行时只依赖各自平台的系统组件。原桌面程序和网页入口仍可单独运行。用户操作见 [使用说明](preview.txt)。
 
 | 模块 | 内容 |
 | --- | --- |
+| macos/app.hpp、macos/drawing.hpp | Mac 窗口、文件对话框、鼠标键盘事件、Retina 绘制 |
 | window.cpp | 工作区、工具面板、配色方案、月缘对比、逐盘选择、直方图、历史与异步输入输出 |
 | capture.cpp、analysis.cpp | 输入曲线和矩阵 ICC、Seestar、观测时间、月食、平滑与定向 |
 | geometry.cpp | 站心视角、正反投影、天平动与镜像配准、局部视角求解 |
@@ -15,6 +16,24 @@
 
 ## 构建
 
+使用安装了命令行开发工具的 Mac。在项目根目录准备 Python 3.9 或更高版本的环境。构建时的 Python 依赖为 NumPy 和 Pillow。运行完整回归测试前，另执行 `.venv/bin/python -m pip install -e ".[test,desktop]"`。
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install numpy 'Pillow>=10'
+```
+
+### macOS
+
+```sh
+bash native/build-macos.sh
+.venv/bin/python -m tools.package_macos --check
+```
+
+生成 `dist/MoonPalette.app` 和 `dist/MoonPalette-1.2.1-macOS-universal.zip`。脚本在首次构建时自动准备 OpenCV 和 JSON 依赖，分别静态编译 arm64 与 x86_64，合成一个 macOS 13 及以上的通用应用。应用使用本地签名，未经 Apple 公证。校验覆盖两个架构、最低系统版本、动态库依赖、签名、压缩包文件内容与执行权限。运行和快捷键见 [Mac 版说明](../docs/macos.md)。
+
+### Windows
+
 在 macOS 项目根目录使用项目的 `.venv`。NumPy、Pillow 仅参与构建和验证。首次准备需要联网下载并验证 LLVM-MinGW、OpenCV 和 nlohmann/json。脚本也会在缺少 CMake、Ninja 时将它们装入构建目录。工具链、静态库和测试产物不进入发行包。
 
 ```sh
@@ -23,11 +42,30 @@ bash native/opencv.sh
 bash native/build.sh
 ```
 
-只修改应用代码后重复最后一行即可。缓存位于 `build/native`。正式构建仅生成 `dist/MoonPalette-1.2.0-Windows-x64.exe`。运行 `.venv/bin/python -m tools.package_windows --check` 检查架构和版本号，并计算校验值。程序从 Win32 RCDATA 直接读取内置资源，无需解包至临时目录。只嵌入白名单中的图像、离线校准表、使用说明和许可证。用户可在「关于」中导出说明与许可。构建时用 macOS 的 sips 将内置示例从 1024 × 993 缩至 768 × 744，项目原图不变。旧示例报告应使用原分辨率的文件恢复。
+只修改应用代码后重复最后一行即可。缓存位于 `build/native`。Windows 构建生成 `dist/MoonPalette-1.2.1-Windows-x64.exe`。运行 `.venv/bin/python -m tools.package_windows --check` 检查架构和版本号，并计算校验值。程序从 Win32 RCDATA 直接读取内置资源，无需解包至临时目录。只嵌入白名单中的图像、离线校准表、使用说明和许可证。用户可在「关于」中导出说明与许可。构建时用 macOS 的 sips 将内置示例从 1024 × 993 缩至 768 × 744，项目原图不变。旧示例报告应使用原分辨率的文件恢复。
+
+## 双平台同步与 GitHub 分支
+
+日常开发可以单独构建任一平台。发布前用上面的 Windows 准备命令装好交叉编译器与静态库。更新版本号、说明和测试后，提交到本地 `main`，在干净的工作区运行以下命令。
+
+```sh
+.venv/bin/python -m tools.release_desktop build
+.venv/bin/python -m tools.release_desktop check
+```
+
+`build` 从同一提交重新编译两端的应用代码，检查版本号、平台、示例、图标和七份校准表。确认两端资源一致后在 `dist` 写入 SHA-256 清单和包含提交号的发布记录，创建本地版本标签与两个源码分支。两个分支都保留完整的共用源码和构建脚本，切出任意一个都能独立构建。以 1.2.1 为例，`build/windows/v1.2.1`、`build/macos/v1.2.1` 和 `v1.2.1` 指向相同提交。下一版本新建对应分支，保留旧分支。
+
+`check` 重新核对当前提交、两个分支、标签、包和校验值。仅在准备上传 GitHub 时执行以下命令。
+
+```sh
+.venv/bin/python -m tools.release_desktop push
+```
+
+`push` 会先执行校验，然后将 `main`、两个平台的版本分支和标签在同一次原子推送中提交到 `origin`。如已有同名分支或标签指向其他提交，停止上传。发布 GitHub Release 时，选择同一标签并附上本次的 Windows EXE、macOS ZIP、`MoonPalette-1.2.1-SHA256.txt` 和 `MoonPalette-1.2.1-release.json`。Git 分支只存可编译源码与项目资源。个人原片、测试报告和构建缓存均留在本机。
 
 ## 自适应月面明度
 
-Windows 新照片默认使用明度基准 100、亮区层次 100 和高光颜色通道保护。明度基准滑杆为 75 至 115，显示值加 35 得到原有的参考中值。默认值对应 135。旧报告和预设继续存储实际参考中值。双击可编辑的滑杆或色阶滑块，恢复该项默认值。算法沿用本机对照页的月面直方图与曲线，按亮度分布下调，保留较暗原片。显示的月面中值取自应用所有调整后的预览。
+两端新照片默认使用明度基准 100、亮区层次 100 和高光颜色通道保护。明度基准滑杆为 75 至 115，显示值加 35 得到原有的参考中值。默认值对应 135。旧报告和预设继续存储实际参考中值。双击可编辑的滑杆或色阶滑块，恢复该项默认值。算法沿用本机对照页的月面直方图与曲线，按亮度分布下调，保留较暗原片。显示的月面中值取自应用所有调整后的预览。
 预览在校色后、手动后期前测量。导出和局部预览从同一完整预览计算曲线，所有分块使用同一条曲线。逐月盘处理独立测量，统一处理使用合并蒙版。新参数保存在报告的 editor 和预设的 light 字段中。旧报告未记录自动平衡时按关闭恢复，避免对已有曲线重复调整。旧版程序可读取公共设置，会忽略新增参数。
 
 ## 离线回归
@@ -35,7 +73,7 @@ Windows 新照片默认使用明度基准 100、亮区层次 100 和高光颜色
 以下 PowerShell 命令在项目根目录运行。使用装好项目测试依赖的 Python 环境，并将单文件 EXE 放在 dist 中。测试需要本地原片和项目模拟集。每次选择新的输出目录。诊断模式不会覆盖已有文件。
 
 ```powershell
-$app = "dist/MoonPalette-1.2.0-Windows-x64.exe"
+$app = "dist/MoonPalette-1.2.1-Windows-x64.exe"
 $out = "results/parity/test01"
 $nov = "2026-11-24.tif"
 $may = "2026-05-31.tif"
@@ -47,6 +85,9 @@ python -m native.check_workspace $out --prepare
 & $app --verify $mono "$out/mono" | Out-Null
 & $app --formats $nov "$out/format" | Out-Null
 & $app --inspect "$out/joint.json" $nov $may seestar.JPG IMG_7198.TIF | Out-Null
+New-Item -ItemType Directory -Path "$out/jpeg", "$out/siril" | Out-Null
+& $app --appearance seestar.JPG "$out/jpeg" | Out-Null
+& $app --appearance IMG_7198.TIF "$out/siril" | Out-Null
 & $app --methods "$out/methods.csv" $nov $may | Out-Null
 New-Item -ItemType Directory "$out/stress" | Out-Null
 & $app --cases $cases "$out/stress" | Out-Null
@@ -54,10 +95,26 @@ New-Item -ItemType Directory "$out/stress" | Out-Null
 foreach ($page in @("dpi125","dpi150","dpi200","small","narrow","gallery","edge","orient","setup","observation","inspection","export")) {
     & $app --capture $nov "$out/$page.png" $page | Out-Null
 }
+foreach ($mode in @("effect","toggle-original","toggle-effect","toggle-space","toggle-compare")) {
+    & $app --capture "@demo" "$out/$mode.png" $mode | Out-Null
+}
 python -m native.check_workspace $out
 ```
 
+Mac 版支持相同的离线命令，程序路径为 `dist/MoonPalette.app/Contents/MacOS/MoonPalette`。以下按钮回归只用内置示例。在已安装测试依赖的环境中运行，检查实际点击后原图、空格预览、处理效果与连续切换对比模式的画面。
+
+```sh
+app=dist/MoonPalette.app/Contents/MacOS/MoonPalette
+out=$(mktemp -d)
+for mode in effect toggle-original toggle-effect toggle-space toggle-compare; do
+    "$app" --capture @demo "$out/$mode.png" "$mode"
+done
+.venv/bin/python -c 'import sys; from pathlib import Path; from native.check_workspace import check_toggle; check_toggle(Path(sys.argv[1]))' "$out"
+```
+
 `--verify` 检查恢复前后渲染、损坏蒙版、原片指纹、多盘参数与暂存状态。`--methods` 对各联合方案拟合并检查系数，记录共同采样数、采纳张数和空间校正数。after 为全局步骤的平均验证误差，不能用来比较各局部算法的最终图像质量。`--cases` 遇到血月和无法确认月面的照片时不批准继续。
+
+Seestar 回归使用同一次拍摄的 JPEG 与 Siril TIFF。检查脚本从原片独立选取晨昏线附近亮度为月面峰值 1.6% 至 3.5% 的像素，核对自动 sRGB 解码、蒙版覆盖、预览和全尺寸导出的亮度增益，并逐像素核对蒙版外的天空和水印。
 
 `--capture` 使用隐藏窗口和与日常界面相同的绘制路径。绘图坐标和鼠标坐标按 96 DPI 布局。实际文本、图标和图像按目标显示器像素栅格化。诊断模式可模拟 100%、125%、150% 和 200% 缩放，检查字体边缘和面板尺寸。该测试不能代替真实多显示器或远程桌面验证。
 

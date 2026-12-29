@@ -1,16 +1,23 @@
 #include "moon.hpp"
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#else
+#import <AppKit/AppKit.h>
+#include <unistd.h>
+#endif
 #include <chrono>
 #include <sstream>
 #include <iomanip>
 #include <stdexcept>
+#include <string_view>
 #include <algorithm>
 #include <cstdlib>
 
 namespace mp {
+#ifdef _WIN32
 Bytes embedded(const Path &name, size_t limit) {
     static constexpr const wchar_t *names[] = {
 #include "resources.inc"
@@ -48,7 +55,31 @@ void save(const Path &destination, const Bytes &data, bool replace) {
         throw std::runtime_error("save");
     }
 }
-int window(HINSTANCE instance, Path home, Path photo, Path capture, std::wstring scenario = {});
+#else
+void save(const Path &destination, const Bytes &data, bool replace) {
+    // Create the temporary file on the same volume. RENAME_EXCL is an atomic
+    // no-clobber operation even when another writer creates the target first.
+    std::string tmp = (destination.parent_path() / ".moonpalette.XXXXXX").string();
+    int fd = mkstemp(tmp.data());
+    if (fd < 0)
+        throw std::runtime_error("save");
+    size_t pos = 0;
+    while (pos < data.size()) {
+        auto n = ::write(fd, data.data() + pos, std::min<size_t>(data.size() - pos, 1 << 24));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        pos += n;
+    }
+    if (::close(fd) || pos != data.size() ||
+        renamex_np(tmp.c_str(), destination.c_str(), replace ? 0 : RENAME_EXCL)) {
+        unlink(tmp.c_str());
+        throw std::runtime_error("save");
+    }
+}
+#endif
+int window(Path home, Path photo, Path capture, std::wstring scenario = {});
 int bench(const Path &home, const Path &file, const Path &base, int count, bool linear) {
     using Clock = std::chrono::steady_clock;
     std::ostringstream report;
@@ -82,24 +113,9 @@ int bench(const Path &home, const Path &file, const Path &base, int count, bool 
     return 0;
 }
 } // namespace mp
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
-    auto aware = reinterpret_cast<BOOL(WINAPI *)(HANDLE)>(
-        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext"));
-    if (!aware || !aware(reinterpret_cast<HANDLE>(-4)))
-        SetProcessDPIAware();
-    wchar_t path[32768];
-    if (!GetModuleFileNameW(nullptr, path, 32768))
-        return 1;
-    auto home = FindResourceW(nullptr, MAKEINTRESOURCEW(101), RT_RCDATA)
-                    ? mp::resourceRoot
-                    : mp::Path(path).parent_path() / L"data";
+static int run(const mp::Path &home, std::vector<std::wstring> a) {
     mp::setHome(home);
-    int n = 0;
-    auto args = CommandLineToArgvW(GetCommandLineW(), &n);
-    if (!args)
-        return 1;
-    std::vector<std::wstring> a(args, args + n);
-    LocalFree(args);
+    int n = int(a.size());
     try {
         if (n > 2 && a[2] == L"@demo" &&
             (a[1] == L"--capture" || a[1] == L"--limb" || a[1] == L"--geometry" ||
@@ -283,7 +299,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
             return 0;
         }
         if (n >= 4 && a[1] == L"--bench")
-            return mp::bench(home, a[2], a[3], n > 4 ? std::clamp(_wtoi(a[4].c_str()), 1, 10) : 1,
+            return mp::bench(home, a[2], a[3], n > 4 ? std::clamp(std::stoi(a[4]), 1, 10) : 1,
                              n > 5 && a[5] == L"linear");
         if (n == 4 && a[1] == L"--formats") {
             auto image = mp::open(a[2], home / L"lroc.dat", false);
@@ -299,8 +315,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
             return 0;
         }
         if ((n == 4 || n == 5) && a[1] == L"--capture")
-            return mp::window(instance, home, a[2], a[3], n == 5 ? a[4] : L"");
-        return mp::window(instance, home, n > 1 ? mp::Path(a[1]) : mp::Path{}, {});
+            return mp::window(home, a[2], a[3], n == 5 ? a[4] : L"");
+        return mp::window(home, n > 1 ? mp::Path(a[1]) : mp::Path{}, {});
     } catch (const std::exception &e) {
         if (n == 3 && a[1] == L"--highlights")
             return 1;
@@ -310,9 +326,54 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int) {
                 mp::save(a[3] + L".error", mp::Bytes(msg.begin(), msg.end()), false);
             } catch (...) {
             }
-        } else if (a.size() < 2 || (a[1] != L"--inspect" && a[1] != L"--methods"))
+        } else if (a.size() < 2 || (a[1] != L"--inspect" && a[1] != L"--methods")) {
+#ifdef _WIN32
             MessageBoxW(nullptr, L"无法启动，请检查程序文件是否完整。", L"MoonPalette",
                         MB_ICONERROR);
+#else
+            fprintf(stderr, "MoonPalette: %s\n", e.what());
+            if (n <= 2) {
+                [NSApplication sharedApplication];
+                NSAlert *alert = [NSAlert new];
+                alert.messageText = @"无法启动，请检查程序文件是否完整。";
+                [alert runModal];
+            }
+#endif
+        }
         return 1;
     }
 }
+#ifdef _WIN32
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
+    auto aware = reinterpret_cast<BOOL(WINAPI *)(HANDLE)>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext"));
+    if (!aware || !aware(reinterpret_cast<HANDLE>(-4)))
+        SetProcessDPIAware();
+    wchar_t path[32768];
+    if (!GetModuleFileNameW(nullptr, path, 32768))
+        return 1;
+    auto home = FindResourceW(nullptr, MAKEINTRESOURCEW(101), RT_RCDATA)
+                    ? mp::resourceRoot
+                    : mp::Path(path).parent_path() / L"data";
+    int n = 0;
+    auto args = CommandLineToArgvW(GetCommandLineW(), &n);
+    if (!args)
+        return 1;
+    std::vector<std::wstring> a(args, args + n);
+    LocalFree(args);
+    return run(home, std::move(a));
+}
+#else
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        std::vector<std::wstring> args;
+        for (int i = 0; i < argc; ++i)
+            if (std::string_view(argv[i]).substr(0, 5) != "-psn_")
+                args.push_back(mp::wide(argv[i]));
+        auto resources = NSBundle.mainBundle.resourceURL;
+        if (!resources)
+            return 1;
+        return run(mp::Path(resources.fileSystemRepresentation) / "data", std::move(args));
+    }
+}
+#endif

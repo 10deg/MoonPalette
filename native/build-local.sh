@@ -7,7 +7,7 @@ src=build/native/src/opencv
 libs=$d/opencv
 mkdir -p "$d" build/native/MoonPalette-Native/data
 if [[ ! -f "$src/CMakeLists.txt" || ! -f build/native/tools/nlohmann_json/include/nlohmann/json.hpp ]]; then
-    bash native/prepare.sh
+    bash native/prepare.sh --macos
 fi
 if [[ ! -f "$d/v110/moonpalette/core.py" ]]; then
     mkdir -p "$d/v110"
